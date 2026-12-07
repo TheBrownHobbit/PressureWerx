@@ -540,6 +540,16 @@ body {
   font-size: 9px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase;
   padding: 1px 5px; border-radius: 3px; border: 1px solid #ffc21a; color: #ffc21a;
 }
+#vis .pb-stat {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 12px; color: var(--label);
+  min-width: 64px;
+}
+#vis .pb-gap {
+  display: inline-flex; align-items: baseline; gap: 6px;
+  padding: 2px 9px; border: 1px solid var(--border); border-radius: 5px;
+  background: #1a1a1a; font-size: 12px; color: var(--muted);
+}
+#vis .pb-gap strong { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-weight: 600; color: var(--brand-ink); font-variant-numeric: tabular-nums; }
 #vis .pb-offset { align-items: center; flex-wrap: wrap; gap: 0; margin-top: 4px; }
 #vis .pb-offset button { margin-top: 0; padding: 4px 8px; margin-right: 3px; }
 #vis .offset-val {
@@ -1948,6 +1958,11 @@ function renderVisualization(DATA) {
         radius: 7, color: '#000', weight: 2, fillColor: previewColor(r), fillOpacity: 1,
         pane: 'markerPane', interactive: false,
       });
+      // Graph-hover dot (D10); the primary keeps v05's black cursor dot.
+      if (r !== P) r.layers.hoverDot = L.circleMarker([0, 0], {
+        radius: 6, color: '#000', weight: 2, fillColor: r.color, fillOpacity: 0.9,
+        pane: 'markerPane', interactive: false,
+      });
     }
     riders.forEach(buildRiderLayers);
     _vis.polylines = P.layers.segs;
@@ -1961,7 +1976,11 @@ function renderVisualization(DATA) {
 
     // ── 6. Time graph ──────────────────────────────────────────────────────
     const tgSvg = document.getElementById('timegraph');
-    const TG_W=900,TG_H=130,TG_PL=38,TG_PR=DATA.secondaryType==='ds'?34:8,TG_PT=8,TG_PB=18;
+    const TG_W=900,TG_H=130,TG_PL=38,TG_PT=8,TG_PB=18;
+    let TG_PR=DATA.secondaryType==='ds'?34:8;   // room for the DS axis when any shown rider has DS
+    // Riders other than the primary that appear on the graph (D9).
+    const graphRiders = () => riders.filter(r => r !== P && r.visible && r.hasPressure);
+    const hasDS = r => r.hasTwoSensors && r.secondaryType === 'ds';
     let tgEffW = TG_W;
     let winYMin = null, winYMax = null, winYMinDS = null, winYMaxDS = null;
     let tgPlayhead = null;   // playhead line on the time graph (rebuilt with the graph)
@@ -2020,18 +2039,33 @@ function renderVisualization(DATA) {
           if (pST>hi) hi=pST;
         }
       }
+      // Other riders share the real-PSI axes (LE + Strut left, DS right).
+      for (const r of graphRiders()) {
+        const rLE = lePressures(r);
+        const rST = (r.hasTwoSensors && !hasDS(r)) ? secPressures(r) : null;
+        for (let i=0; i<r.N; i++) {
+          if (!inWin(r.segMs[i])) continue;
+          if (rLE[i]<lo) lo=rLE[i];
+          if (rLE[i]>hi) hi=rLE[i];
+          if (rST) { if (rST[i]<lo) lo=rST[i]; if (rST[i]>hi) hi=rST[i]; }
+        }
+      }
       [winYMin, winYMax] = _snapRange(lo, hi, DATA.data_min, DATA.data_max, 0.1, 0.3);
 
-      if (isDS) {
-        const dsP = secPressures(P);
+      const dsRiders = [P, ...graphRiders()].filter(hasDS);
+      if (dsRiders.length) {
         let dsLo=Infinity, dsHi=-Infinity;
-        for (let i=0; i<P.N; i++) {
-          if (!inWin(P.segMs[i])) continue;
-          const pDS=dsP[i];
-          if (pDS<dsLo) dsLo=pDS;
-          if (pDS>dsHi) dsHi=pDS;
+        for (const r of dsRiders) {
+          const dsP = secPressures(r);
+          for (let i=0; i<r.N; i++) {
+            if (!inWin(r.segMs[i])) continue;
+            const pDS=dsP[i];
+            if (pDS<dsLo) dsLo=pDS;
+            if (pDS>dsHi) dsHi=pDS;
+          }
         }
-        [winYMinDS, winYMaxDS] = _snapRange(dsLo, dsHi, DATA.data_min_st, DATA.data_max_st, 0.01, 0.03);
+        const d0 = dsRiders[0].data;
+        [winYMinDS, winYMaxDS] = _snapRange(dsLo, dsHi, d0.data_min_st, d0.data_max_st, 0.01, 0.03);
       } else {
         winYMinDS = null; winYMaxDS = null;
       }
@@ -2041,6 +2075,7 @@ function renderVisualization(DATA) {
       while(tgSvg.firstChild) tgSvg.removeChild(tgSvg.firstChild);
       tgEffW = Math.round(tgSvg.getBoundingClientRect().width) || TG_W;
       tgSvg.setAttribute('viewBox', `0 0 ${tgEffW} ${TG_H}`);
+      TG_PR = (DATA.secondaryType === 'ds' || graphRiders().some(hasDS)) ? 34 : 8;
       const fs = tgEffW < 500 ? 11 : 9;
       const pW=tgEffW-TG_PL-TG_PR, pH=TG_H-TG_PT-TG_PB;
       const secondaryType = DATA.secondaryType;
@@ -2064,7 +2099,8 @@ function renderVisualization(DATA) {
         const t=el('text',{x:TG_PL-4,y:yy+3,'font-size':String(fs),fill:'rgba(255,255,255,.75)','text-anchor':'end'});
         t.textContent=y.toFixed(labelPrec); tgSvg.appendChild(t);
       }
-      if (secondaryType === 'ds' && showSecondary && winYMinDS !== null) {
+      const dsAxisShown = strutChk.checked && winYMinDS !== null && [P, ...graphRiders()].some(hasDS);
+      if (dsAxisShown) {
         const gridStepDS = GRID_STEPS.find(s=>(winYMaxDS-winYMinDS)/s<=10) ?? GRID_STEPS[GRID_STEPS.length-1];
         const labelPrecDS = gridStepDS < 0.02 ? 3 : gridStepDS < 0.1 ? 2 : 1;
         for(let y=Math.ceil(winYMinDS/gridStepDS)*gridStepDS;y<=winYMaxDS+1e-9;y+=gridStepDS){
@@ -2120,6 +2156,32 @@ function renderVisualization(DATA) {
         }
       }
 
+      // Other riders: one path per series, in rider colour; brighter inside
+      // the time window, faint outside (§4.5).
+      for (const r of graphRiders()) {
+        const series = [{ p: lePressures(r), y: yS, dash: '5,3' }];
+        if (r.hasTwoSensors && strutChk.checked) {
+          const yr = hasDS(r) ? yS2 : yS;
+          if (yr) series.push({ p: secPressures(r), y: yr, dash: '1.5,2.5' });
+        }
+        let i0 = -1, i1 = -1;
+        for (let i = 0; i < r.N; i++) if (inWin(r.segMs[i])) { if (i0 < 0) i0 = i; i1 = i; }
+        const ptsFor = (ser, a, b) => {
+          const pts = [];
+          for (let i = a; i <= b; i++) pts.push(xT(r.segMs[i]).toFixed(1) + ',' + ser.y(ser.p[i]).toFixed(1));
+          // segment b runs to the next segment's start (or the rider's end)
+          const xe = xT(b + 1 < r.N ? r.segMs[b + 1] : r.endMs), ye = ser.y(ser.p[Math.min(b + 1, r.N - 1)]);
+          pts.push(xe.toFixed(1) + ',' + ye.toFixed(1));
+          return pts.join(' ');
+        };
+        for (const ser of series) {
+          tgSvg.appendChild(el('polyline', { points: ptsFor(ser, 0, r.N - 1), fill: 'none', stroke: r.color,
+            'stroke-width': '1', 'stroke-opacity': '0.3', 'stroke-dasharray': ser.dash }));
+          if (i0 >= 0) tgSvg.appendChild(el('polyline', { points: ptsFor(ser, i0, i1), fill: 'none', stroke: r.color,
+            'stroke-width': '1.6', 'stroke-opacity': '0.95', 'stroke-dasharray': ser.dash }));
+        }
+      }
+
       if (document.getElementById('showInterpChk').checked && DATA.interpMask) {
         let runStart = -1, runType = 0;
         for (let i = 0; i <= N; i++) {
@@ -2148,10 +2210,29 @@ function renderVisualization(DATA) {
       const tipTxt=el('text',{'font-size':String(fs+2),fill:'#e0e0e0','text-anchor':'middle','dominant-baseline':'middle'});
       tip.appendChild(tipBg); tip.appendChild(tipTxt); tgSvg.appendChild(tip);
       const overlay=el('rect',{x:TG_PL,y:TG_PT,width:pW,height:pH,fill:'none','pointer-events':'all',cursor:'crosshair'});
+      // One rider's values at t for the comparison tooltip ('—' outside its data).
+      function riderTipText(r, t) {
+        if (t < r.t0Ms || t > r.endMs) return `${r.name} —`;
+        const i = segAt(r, t);
+        const le = lePressures(r)[i];
+        let txt = `${r.name} ${le.toFixed(2)}`;
+        if (r.hasTwoSensors && strutChk.checked) {
+          const ds = r.secondaryType === 'ds';
+          txt += ` ${ds ? 'DS' : 'ST'} ${secPressures(r)[i].toFixed(ds ? 3 : 2)}`;
+        }
+        return txt;
+      }
       function showTip(clientX){
         const r=tgSvg.getBoundingClientRect();
         const svgX=(clientX-r.left)*(tgEffW/r.width);
         const t=fracClock(Math.max(0,Math.min(1,(svgX-TG_PL)/pW)));
+        const others = graphRiders().length ? riders.filter(x => x.visible) : [];
+        others.forEach(x => {
+          if (x === P) return;
+          const dot = x.layers.hoverDot;
+          if (t >= x.t0Ms && t <= x.endMs) { dot.setLatLng(riderPosAt(x, t)); if (!map.hasLayer(dot)) dot.addTo(map); }
+          else dot.remove();
+        });
         const idx=segAt(P,t);
         const psi=pressures[idx];
         const timeStr=msToClock(P.segMs[idx]);
@@ -2163,7 +2244,9 @@ function renderVisualization(DATA) {
         const psiStr = psiST != null
           ? `LE ${psi.toFixed(2)}  ${secLabel} ${psiST.toFixed(secPrec)} PSI`
           : `${psi.toFixed(2)} PSI`;
-        tipTxt.textContent=`${psiStr}  ${timeStr}`;
+        tipTxt.textContent = others.length
+          ? `${riders.filter(x => x.visible && x.hasPressure).map(x => riderTipText(x, t)).join('  ·  ')} PSI  ${msToClock(t)}`
+          : `${psiStr}  ${timeStr}`;
         const tw=tipTxt.getComputedTextLength()+12, th=16;
         const tx=Math.max(TG_PL+tw/2,Math.min(tgEffW-TG_PR-tw/2,svgX));
         tipBg.setAttribute('x',tx-tw/2); tipBg.setAttribute('y',TG_PT+2);
@@ -2171,12 +2254,16 @@ function renderVisualization(DATA) {
         tipTxt.setAttribute('x',tx); tipTxt.setAttribute('y',TG_PT+2+th/2);
         tip.setAttribute('visibility','visible');
         const [la1c,lo1c,la2c,lo2c]=DATA.segments[idx];
-        cursorMarker.setLatLng([(la1c+la2c)/2,(lo1c+lo2c)/2]);
-        if(!map.hasLayer(cursorMarker)) cursorMarker.addTo(map);
+        if (others.length && (t < P.t0Ms || t > P.endMs)) cursorMarker.remove();
+        else {
+          cursorMarker.setLatLng([(la1c+la2c)/2,(lo1c+lo2c)/2]);
+          if(!map.hasLayer(cursorMarker)) cursorMarker.addTo(map);
+        }
       }
       function hideTip(){
         tip.setAttribute('visibility','hidden');
         if(map.hasLayer(cursorMarker)) cursorMarker.remove();
+        riders.forEach(x => x.layers.hoverDot && x.layers.hoverDot.remove());
       }
       overlay.addEventListener('mousemove',e=>showTip(e.clientX));
       overlay.addEventListener('mouseleave',hideTip);
@@ -2427,6 +2514,42 @@ function renderVisualization(DATA) {
 
     let scrubbing = false;
     // Redraw everything that depends on the playhead, for every rider.
+    // Comparison readouts (F): live speed per rider and distance apart.
+    const toRad = d => d * Math.PI / 180;
+    function distM(a, b) {
+      const dy = (a[0] - b[0]) * 111320;
+      const dx = (a[1] - b[1]) * 111320 * Math.cos(toRad((a[0] + b[0]) / 2));
+      return Math.hypot(dx, dy);
+    }
+    // Speed in knots over a 6 s window, clamped to the rider's data.
+    function speedKn(r, t) {
+      const ta = Math.max(r.t0Ms, t - 3000), tb = Math.min(r.endMs, t + 3000);
+      const dt = (tb - ta) / 1000;
+      return dt > 0 ? distM(riderPosAt(r, ta), riderPosAt(r, tb)) / dt * 1.943844 : 0;
+    }
+    function fmtDurS(sec) {
+      sec = Math.round(sec);
+      const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s2 = sec % 60;
+      return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s2).padStart(2, '0');
+    }
+    function renderReadouts() {
+      if (riders.length < 2) return;
+      const live = [];
+      riders.forEach(r => {
+        const el = r.statEl;
+        if (!el) return;
+        if (!r.visible) { el.textContent = ''; return; }
+        if (headAtEnd) { el.textContent = '—'; return; }
+        if (nowMs < r.t0Ms) el.textContent = 'starts in ' + fmtDurS((r.t0Ms - nowMs) / 1000);
+        else if (nowMs > r.endMs) el.textContent = 'finished';
+        else { el.textContent = speedKn(r, nowMs).toFixed(1) + ' kn'; live.push(r); }
+      });
+      if (gapEl) gapEl.textContent = live.length === 2
+        ? Math.round(distM(riderPosAt(live[0], nowMs), riderPosAt(live[1], nowMs))).toLocaleString('en-NZ') + ' m'
+        : '—';
+    }
+    let gapEl = null;
+
     function renderPlayhead() {
       const ps = clockFrac(winS) * 100, pe = clockFrac(winE) * 100;
       const ph = clockFrac(nowMs) * 100;
@@ -2443,6 +2566,7 @@ function renderVisualization(DATA) {
         if (headAtEnd || !r.visible || nowMs < r.t0Ms || nowMs > r.endMs) m.remove();
         else { m.setLatLng(riderPosAt(r, nowMs)); if (!map.hasLayer(m)) m.addTo(map); }
       });
+      renderReadouts();
     }
     function seek(t) {
       nowMs = Math.max(winS, Math.min(winE, t));
@@ -2581,12 +2705,16 @@ function renderVisualization(DATA) {
       if (r.layers.group) on ? r.layers.group.addTo(map) : r.layers.group.remove();
       renderRiderUI();
       renderPlayhead();
+      if (!DATA.noPressure) { computeWindowYRange(); drawTimeGraph(); }
     }
     function renderRiderUI() {
       const comparing = riders.length > 1;
       visEl2.classList.toggle('comparing', comparing);
       addRiderBtn.textContent = comparing ? 'Remove rider 2' : 'Add rider';
       ridersRow.innerHTML = ''; offsetRow.innerHTML = '';
+      gapEl = null;
+      // Strut/DS toggle (D9) shows if any rider has a second sensor.
+      strutLbl.style.display = riders.some(r => r.hasTwoSensors) ? '' : 'none';
       if (!comparing) return;
       riders.forEach(r => {
         const el = document.createElement(r === P ? 'span' : 'label');
@@ -2606,8 +2734,16 @@ function renderVisualization(DATA) {
           b.title = 'No timestamps in this file — 1 point per second assumed';
           el.appendChild(b);
         }
-        ridersRow.appendChild(el);
+        r.statEl = document.createElement('span'); r.statEl.className = 'pb-stat';
+        r.statEl.title = 'Speed (6 s average)';
+        const wrapR = document.createElement('span'); wrapR.className = 'pb-rider';
+        wrapR.append(el, r.statEl);
+        ridersRow.appendChild(wrapR);
       });
+      const gap = document.createElement('span'); gap.className = 'pb-gap'; gap.title = 'Distance apart';
+      gap.innerHTML = 'Apart <strong>—</strong>';
+      gapEl = gap.querySelector('strong');
+      ridersRow.appendChild(gap);
       // Offset row for rider 2 (B6 / B7)
       const r = riders[1];
       const lbl = document.createElement('span'); lbl.className = 'pb-label'; lbl.style.marginLeft = '0';
@@ -2667,6 +2803,7 @@ function renderVisualization(DATA) {
       const r = riders.pop();
       r.layers.group.remove();
       r.layers.marker.remove();
+      r.layers.hoverDot.remove();
       const wasFull = windowIsFull();
       setRiderLabels();
       renderRiderUI();

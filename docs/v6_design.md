@@ -241,8 +241,8 @@ Also ignore a second-file drop in that case. Phones then behave exactly like v05
 
 ## 6. Suggested build order
 
-1. **GPX parser** into v05's existing no-pressure path (small and useful on its own; see the
-   8 Dec 2026 GPX investigation: roughly 60–100 lines).
+1. **GPX parser** into v05's existing no-pressure path (small and useful on its own; roughly 60–100 lines;
+   see Appendix A).
 2. **Local time** (B8).
 3. **Playback** (scrubber, play/pause, speeds, playhead within the time window) for a **single**
    rider, including the "Shorten tails" checkbox (Q1).
@@ -267,3 +267,61 @@ working exactly as in v05, checked against the example sessions before moving on
 - Landing-page example sessions 1–3: single-rider regression checks.
 - Two FIT sessions with pressure and overlapping times: two sets exist (per discussion). Add them
   to `comp/` or the examples when building step 6.
+
+---
+
+## Appendix A — GPX in v05: where things are
+
+v05 already has a **"no pressure" mode** (`DATA.noPressure`): a FIT file with GPS but no pressure
+fields draws the track in solid red, hides the pressure-window and time-window panels, turns off the
+R / T / F keys, and shows a message where the graph would be. GPX should go down this same path.
+**This mode has not been tested recently with a real file; test it first, using `comp/Todd.gpx`.**
+
+Every input format becomes the same list of records (`{timestamp, lat, lon, …pressure fields}`,
+with `timestamp` in **FIT epoch seconds**, i.e. Unix seconds − `FIT_EPOCH` 631065600). This list
+goes into `processRecords()` → `renderVisualization()`. `parseCSVFile()` is the model to copy.
+
+Places in `pressure_map_interactive_v05.html` that need changing (line numbers as of commit `b2a5fea`):
+
+| Line | What | Change |
+|---|---|---|
+| ~596 | Landing text "Drop a .fit, .zip, or .csv file here" | add .gpx |
+| ~599 | `<input accept=".fit,.zip,.csv">` | add `.gpx` |
+| ~1117–1120 | `extractFit()`: ZIP must contain a `.fit` | optional: allow `.gpx` in ZIP |
+| ~1329 | `handleFile()` | add a `.gpx` branch: `parseGpx` → `processRecords` → `renderVisualization` |
+| ~1358 | Fallback error "is this a valid FIT or PressureWerx CSV?" | mention GPX |
+| ~1799 | `drawNoPressureMessage()`: "No pressure data found — check sensor pairing" | GPX-specific text, e.g. "GPX file — track only, no pressure data" |
+| ~1910, ~2035 | Export filename regex (strips `.fit` / `.zip` / `.csv`) | add `gpx` |
+| ~2323–2324 | Drag-and-drop extension check and its error message | add `.gpx` |
+
+**Single-rider GPX exports:** Export CSV works, with an empty pressure column. Export Archive CSV
+works too (weather only needs GPS). Keep both visible for GPX unless decided otherwise.
+
+## Appendix B — Implementation notes
+
+- **Time axis refactor.** v05's time window (`winStart` / `winEnd`) and graph work in **segment
+  indexes** (one segment = 2 GPS points, `DECIM = 2` in `_buildSegs`), not seconds. A shared clock
+  across two riders needs the window and playhead in **absolute time (ms)**, mapped to each rider's
+  segment index via `seg_seconds`. Do this in build step 4 (rider model), invisibly to the user.
+- **v05 shows times in UTC** (`toHMS` in `processRecords`); B8 replaces this with local time.
+- **Colour-range slider percentage logic** to reuse: `renderVisualization`, around line 1704
+  (LE vmin/vmax → fraction of the LE data range → same fraction of the other sensor's range).
+- **Code to lift from `course_comp.html`:** `idxAt` (binary search), `posAt` (interpolated
+  position), `speedKn` (knots over 6 s), `distM`, the playback loop (`tick`, `setPlaying`, `SPEEDS`),
+  the offset rows (`applyOffset`, `fmtOffset`, 0.5 s steps rounded to 0.1 s), and the rider
+  show/hide toggle (`setVisible`). Rider colours: Todd red `#E8291C`, blue `#2fb4ff`,
+  yellow `#ffc21a`.
+- **`course_comp.html` has its track data built in** (a JSON array in the page). If it ever needs
+  editing, edit the HTML directly; the script that generated it was temporary and not kept.
+- **Git workflow in this repo:** commit directly to `main`, then push.
+
+## Appendix C — Starting a build session
+
+Prompt to start a fresh session:
+
+> Read `docs/v6_design.md`. We're building `pressure_map_interactive_v06.html` in the steps in §6.
+> Start with step N. Don't modify v05. Single-rider behaviour must stay identical to v05.
+
+Before starting step 5 or 6, put two FIT sessions **with pressure and overlapping times** into
+`comp/`. They are needed for testing, and are not in the repo yet.
+

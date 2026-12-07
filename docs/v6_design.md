@@ -303,6 +303,11 @@ works too (weather only needs GPS). Keep both visible for GPX unless decided oth
   indexes** (one segment = 2 GPS points, `DECIM = 2` in `_buildSegs`), not seconds. A shared clock
   across two riders needs the window and playhead in **absolute time (ms)**, mapped to each rider's
   segment index via `seg_seconds`. Do this in build step 4 (rider model), invisibly to the user.
+  **Done in step 4 (8 Dec 2026).** Decided then: the graph, time slider and scrubber use **real clock
+  time**, so GPS gaps show at their true length (a straight line across the gap). This is a visible
+  change only where there are gaps (example session 2 has a 13-minute one near the end), and it fixes
+  v05's graph and map-tooltip times, which were wrong after a gap (up to 13 min in session 2). Map
+  colours, CSV output and graph colours / y-values are unchanged from v05.
 - **v05 shows times in UTC** (`toHMS` in `processRecords`); B8 replaces this with local time.
 - **Colour-range slider percentage logic** to reuse: `renderVisualization`, around line 1704
   (LE vmin/vmax → fraction of the LE data range → same fraction of the other sensor's range).

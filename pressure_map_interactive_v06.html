@@ -1217,6 +1217,7 @@ function processRecords(records, tz = null) {
     segments, seg_seconds: segSeconds,
     duration_s:    tEnd - tStart,
     t_date_str:    toDateStr(tStart),
+    t_start_ts:    tStart,          // FIT-epoch seconds of the first record (v6 rider clock)
     t_start_str:   toHMS(tStart),
     t_end_str:     toHMS(tEnd),
     tz,
@@ -1584,6 +1585,62 @@ const INTERP_COLORS = {
 // ── Vis-state module (encapsulated so re-entry is safe) ──────────────────────
 let _vis = null;   // holds live vis state; destroyed on "Load different file"
 
+// ── Rider model (v6) ─────────────────────────────────────────────────────────
+// A rider wraps one processed session. Times on the shared clock are Unix ms;
+// segMs[i] is when segment i starts, endMs when the rider's data ends.
+const RIDER_COLORS = ['#E8291C', '#2fb4ff'];   // primary = brand red, rider 2 = blue
+function makeRider(DATA, id, fileName) {
+  const r = {
+    id,
+    name:          (fileName || 'rider').replace(/\.(fit|zip|csv|gpx)$/i, ''),   // A3
+    fileName,
+    color:         RIDER_COLORS[id] || '#ffc21a',
+    data:          DATA,
+    // Fields buildDataCsvRows() reads, so a rider can be exported directly.
+    rawRecords:    DATA._rawRecords,
+    hasTwoSensors: DATA.hasTwoSensors,
+    primaryKey:    DATA.primaryKey,
+    secondaryType: DATA.secondaryType,
+    estimatedTime: !!DATA.estimatedTime,
+    hasPressure:   !DATA.noPressure,
+    N:             DATA.segments.length,
+    baseT0Ms:      (DATA.t_start_ts + FIT_EPOCH) * 1000,
+    offsetS:       0,                       // user offset (rider 2 only, step 5)
+    visible:       true,
+    layers:        {},
+  };
+  setRiderOffset(r, 0);
+  return r;
+}
+// (Re)compute a rider's absolute times from its base start + offset.
+function setRiderOffset(r, offsetS) {
+  r.offsetS = offsetS;
+  r.t0Ms  = r.baseT0Ms + offsetS * 1000;
+  r.endMs = r.t0Ms + r.data.duration_s * 1000;
+  r.segMs = Float64Array.from(r.data.seg_seconds, s => r.t0Ms + s * 1000);
+}
+// Number of the rider's segments that start before t (binary search).
+function segsBefore(r, t) {
+  const a = r.segMs;
+  let lo = 0, hi = a.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < t) lo = m + 1; else hi = m; }
+  return lo;
+}
+// Index of the segment in progress at t (clamped to the rider's segments).
+function segAt(r, t) {
+  return Math.max(0, Math.min(r.N - 1, segsBefore(r, t) - 1));
+}
+// Rider position at t, interpolated along the segment in progress.
+function riderPosAt(r, t) {
+  const n = segsBefore(r, t);
+  const i = Math.max(0, Math.min(r.N - 1, n - 1));
+  const [la1, lo1, la2, lo2] = r.data.segments[i];
+  const end = i + 1 < r.N ? r.segMs[i + 1] : r.endMs;
+  const d = end - r.segMs[i];
+  const f = n === 0 ? 0 : (d > 0 ? Math.max(0, Math.min(1, (t - r.segMs[i]) / d)) : 0);
+  return [la1 + (la2 - la1) * f, lo1 + (lo2 - lo1) * f];
+}
+
 function _teardownVis() {
   if (_vis) {
     if (_vis.map)         _vis.map.remove();
@@ -1668,11 +1725,42 @@ function renderVisualization(DATA) {
     document.getElementById('timeWindowPanel').style.display = 'none';
   }
 
-  // ── 4. Slider state ──────────────────────────────────────────────────────
+  // ── 4. Riders and the shared clock ───────────────────────────────────────
+  // v6 rider model: a list of riders (only the primary until step 5 adds
+  // "Add rider"). Everything time-dependent — the time window, the playhead,
+  // the graph x-axis — is absolute time (Unix ms) on one shared clock; each
+  // rider maps it to its own segments through r.segMs (segment start times).
+  // The graph and time slider are therefore real-time, so GPS gaps show at
+  // their true length (v05 spaced them by GPS point, squeezing gaps out).
+  const P = makeRider(DATA, 0, _vis.fileName);   // primary rider (A1)
+  const riders = [P];
+  _vis.riders = riders;
+  let tMin = 0, tMax = 1;
+  function computeClock() {
+    tMin = Math.min(...riders.map(r => r.t0Ms));
+    tMax = Math.max(...riders.map(r => r.endMs));
+    if (tMax <= tMin) tMax = tMin + 1000;
+  }
+  computeClock();
+  const clockFrac = t => (t - tMin) / (tMax - tMin);
+  const fracClock = f => tMin + f * (tMax - tMin);
+
+  // Listeners on page-level elements are all registered with this signal and
+  // removed together on teardown (v05 stacked a new set on every file load).
+  const listenAbort = new AbortController();
+  const LSN = { signal: listenAbort.signal };
+
+  // ── 4b. Slider state ─────────────────────────────────────────────────────
+  // Colour range: in the primary rider's LE PSI; other sensors/riders get the
+  // same fraction of their own data range (design C).
   const SMIN = DATA.data_min - 0.3, SMAX = DATA.data_max + 0.3;
   let vmin = DATA.default_min, vmax = DATA.default_max;
-  const N_SEG = DATA.segments.length;
-  let winStart = 0, winEnd = N_SEG;
+  // Time window (Unix ms), one for all riders (D11), a hard limit (D12).
+  let winS = tMin, winE = tMax;
+  const MIN_WIN_MS = 2000;
+  // Is a segment starting at t inside the window? The end is inclusive only
+  // at the end of the clock, so the full window covers every segment (as v05).
+  const inWin = t => t >= winS && (t < winE || winE >= tMax);
 
   const wrap       = document.getElementById('sliderWrap');
   const thumbMin   = document.getElementById('thumbMin');
@@ -1698,15 +1786,13 @@ function renderVisualization(DATA) {
     vminLbl.textContent=vmin.toFixed(2); vmaxLbl.textContent=vmax.toFixed(2);
   }
 
-  function idxToSec(idx) {
-    if (idx<=0) return 0;
-    if (idx>=N_SEG) return DATA.duration_s;
-    return DATA.seg_seconds[idx];
-  }
-  function secToClock(s) {
-    const [hh,mm,ss]=DATA.t_start_str.split(':').map(Number);
-    const tot=hh*3600+mm*60+ss+s;
-    const H=Math.floor(tot/3600)%24, M=Math.floor((tot%3600)/60), S=Math.floor(tot%60);
+  // Wall-clock label for an absolute time, in the session's local time (B8).
+  // Built from the primary rider's local start string, as v05 did.
+  const [cH0, cM0, cS0] = DATA.t_start_str.split(':').map(Number);
+  function msToClock(ms) {
+    const tot = cH0*3600 + cM0*60 + cS0 + (ms - P.t0Ms) / 1000;
+    const day = ((tot % 86400) + 86400) % 86400;
+    const H=Math.floor(day/3600), M=Math.floor((day%3600)/60), S=Math.floor(day%60);
     return `${String(H).padStart(2,'0')}:${String(M).padStart(2,'0')}:${String(S).padStart(2,'0')}`;
   }
   function secToDur(s) {
@@ -1716,13 +1802,12 @@ function renderVisualization(DATA) {
   }
 
   function updateTimeThumbs() {
-    const ps=(winStart/N_SEG)*100, pe=(winEnd/N_SEG)*100;
+    const ps=clockFrac(winS)*100, pe=clockFrac(winE)*100;
     tThumbS.style.left=ps+'%'; tThumbE.style.left=pe+'%';
     tRangeDiv.style.left=ps+'%'; tRangeDiv.style.width=(pe-ps)+'%';
-    const s0=idxToSec(winStart), s1=idxToSec(winEnd);
-    timeStartL.textContent=secToClock(s0);
-    timeEndL.textContent=secToClock(s1);
-    timeDurL.textContent=secToDur(s1-s0);
+    timeStartL.textContent=msToClock(winS);
+    timeEndL.textContent=msToClock(winE);
+    timeDurL.textContent=secToDur((winE-winS)/1000);
   }
 
   // ── 5. Leaflet map ───────────────────────────────────────────────────────
@@ -1739,31 +1824,45 @@ function renderVisualization(DATA) {
       'Streets (OSM)':      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap contributors',maxZoom:19}),
     }).addTo(map);
 
-    const polylines = [];
-    const [sh0,sm0,ss0]=DATA.t_start_str.split(':').map(Number), sBase0=sh0*3600+sm0*60+ss0;
-    DATA.segments.forEach(([la1,lo1,la2,lo2,p],i)=>{
-      const pl = L.polyline([[la1,lo1],[la2,lo2]], { weight:2, opacity:0.95 }).addTo(map);
-      pl._pressure = p;
-      const tot0=sBase0+(i/N_SEG)*DATA.duration_s;
-      const H0=Math.floor(tot0/3600)%24, M0=Math.floor((tot0%3600)/60), S0=Math.floor(tot0%60);
-      pl.bindTooltip(
-        DATA.noPressure
-          ? `${String(H0).padStart(2,'0')}:${String(M0).padStart(2,'0')}:${String(S0).padStart(2,'0')}`
-          : `${p.toFixed(2)} PSI  ${String(H0).padStart(2,'0')}:${String(M0).padStart(2,'0')}:${String(S0).padStart(2,'0')}`,
-        {sticky:true}
-      );
-      polylines.push(pl);
-    });
-    _vis.polylines = polylines;
+    // Segment states: 0 = outside the time window (grey, as v05),
+    // 1 = coloured trail (pressure colour; solid rider colour with no pressure),
+    // 2 = inside the window but not (yet) in the trail. The primary rider's
+    //     preview and dot are grey, not red, so they don't read as a third
+    //     colour next to the pressure gradient (decided 8 Dec 2026); other
+    //     riders use their rider colour.
+    // With the playhead at the window end (the default) every in-window
+    // segment is state 1, i.e. exactly v05's look.
+    const PREVIEW_COLOR = '#dcdcdc';
+    const previewColor = r => r === P ? PREVIEW_COLOR : r.color;
+
+    // Per-rider map layers: one polyline per segment (restyled individually),
+    // plus a playhead marker (shown only while the playhead is off the end).
+    function buildRiderLayers(r) {
+      const D = r.data;
+      r.layers.segs = D.segments.map(([la1,lo1,la2,lo2,p], i) => {
+        const pl = L.polyline([[la1,lo1],[la2,lo2]], { weight:2, opacity:0.95 }).addTo(map);
+        pl._pressure = p;
+        const ts = msToClock(r.segMs[i]);
+        pl.bindTooltip(D.noPressure ? ts : `${p.toFixed(2)} PSI  ${ts}`, {sticky:true});
+        return pl;
+      });
+      r.segState = new Int8Array(r.N).fill(-1);   // -1 = not styled yet
+      r.layers.marker = L.circleMarker([0, 0], {
+        radius: 7, color: '#000', weight: 2, fillColor: previewColor(r), fillOpacity: 1,
+        pane: 'markerPane', interactive: false,
+      });
+    }
+    riders.forEach(buildRiderLayers);
+    _vis.polylines = P.layers.segs;
 
     L.circleMarker(DATA.start, { radius:7, color:'black', weight:2, fillColor:'lime',  fillOpacity:1 }).addTo(map).bindPopup('Start');
     L.circleMarker(DATA.end,   { radius:7, color:'white', weight:2, fillColor:'black', fillOpacity:1 }).addTo(map).bindPopup('End');
     const cursorMarker = L.circleMarker([0,0], {radius:6, color:'#000', weight:2, fillColor:'#000', fillOpacity:0.85, pane:'markerPane'});
     map.fitBounds(DATA.bbox, { padding:[20,20] });
     setTimeout(()=>map.invalidateSize(),100);
-    window.addEventListener('resize', ()=>{ map.invalidateSize(); if(DATA.noPressure) drawNoPressureMessage(); else drawTimeGraph(); });
+    window.addEventListener('resize', ()=>{ map.invalidateSize(); if(DATA.noPressure) drawNoPressureMessage(); else drawTimeGraph(); }, LSN);
 
-    // ── 6. applyColors / drawTimeGraph ────────────────────────────────────
+    // ── 6. Time graph ──────────────────────────────────────────────────────
     const tgSvg = document.getElementById('timegraph');
     const TG_W=900,TG_H=130,TG_PL=38,TG_PR=DATA.secondaryType==='ds'?34:8,TG_PT=8,TG_PB=18;
     let tgEffW = TG_W;
@@ -1775,17 +1874,20 @@ function renderVisualization(DATA) {
       for(const[k,v] of Object.entries(attrs)) e.setAttribute(k,v);
       return e;
     }
+    // Graph x for an absolute time.
+    const xT = t => TG_PL + clockFrac(t) * (tgEffW - TG_PL - TG_PR);
 
-    if (!DATA.noPressure) {
-      polylines.forEach((pl,i)=>{
+    // Hovering a map segment marks its time on the graph.
+    riders.filter(r => r.hasPressure).forEach(r => {
+      r.layers.segs.forEach((pl,i)=>{
         pl.on('mouseover',()=>{
           tgSvg.querySelector('#map-cursor')?.remove();
-          const x=TG_PL+(i/N_SEG)*(tgEffW-TG_PL-TG_PR);
+          const x=xT(r.segMs[i]);
           tgSvg.appendChild(el('line',{id:'map-cursor',x1:x,y1:TG_PT,x2:x,y2:TG_H-TG_PB,stroke:'#dcdcdc','stroke-width':'1.2'}));
         });
         pl.on('mouseout',()=>tgSvg.querySelector('#map-cursor')?.remove());
       });
-    }
+    });
 
     function _snapRange(lo, hi, fallbackLo, fallbackHi, snap, minSpan) {
       if (!isFinite(lo) || !isFinite(hi)) { lo = fallbackLo; hi = fallbackHi; }
@@ -1795,19 +1897,21 @@ function renderVisualization(DATA) {
       return [yMinNew, yMaxNew];
     }
 
+    // Pressure series for the graph (smoothed or raw), per rider.
+    const lePressures  = r => smoothChk.checked ? r.data.segments.map(s=>s[4]) : r.data.rawPressures;
+    const secPressures = r => smoothChk.checked
+      ? r.data.segments.map(s=>s[5]??0)
+      : (r.data.rawPressuresST.length ? r.data.rawPressuresST : r.data.segments.map(s=>s[5]??0));
+
     function computeWindowYRange() {
-      const startIdx = winStart, endIdx = Math.min(winEnd, N_SEG-1);
       const isDS = DATA.secondaryType === 'ds';
-      const leP = smoothChk.checked ? DATA.segments.map(s=>s[4]) : DATA.rawPressures;
+      const leP = lePressures(P);
       // DS gets its own independent right-hand axis, so it's excluded from the
       // combined LE range below; Strut still shares the LE axis as before.
-      const stP = (DATA.hasTwoSensors && !isDS)
-        ? (smoothChk.checked
-            ? DATA.segments.map(s=>s[5]??0)
-            : (DATA.rawPressuresST.length ? DATA.rawPressuresST : DATA.segments.map(s=>s[5]??0)))
-        : null;
+      const stP = (DATA.hasTwoSensors && !isDS) ? secPressures(P) : null;
       let lo=Infinity, hi=-Infinity;
-      for (let i=startIdx; i<=endIdx; i++) {
+      for (let i=0; i<P.N; i++) {
+        if (!inWin(P.segMs[i])) continue;
         const pLE=leP[i];
         if (pLE<lo) lo=pLE;
         if (pLE>hi) hi=pLE;
@@ -1820,11 +1924,10 @@ function renderVisualization(DATA) {
       [winYMin, winYMax] = _snapRange(lo, hi, DATA.data_min, DATA.data_max, 0.1, 0.3);
 
       if (isDS) {
-        const dsP = smoothChk.checked
-          ? DATA.segments.map(s=>s[5]??0)
-          : (DATA.rawPressuresST.length ? DATA.rawPressuresST : DATA.segments.map(s=>s[5]??0));
+        const dsP = secPressures(P);
         let dsLo=Infinity, dsHi=-Infinity;
-        for (let i=startIdx; i<=endIdx; i++) {
+        for (let i=0; i<P.N; i++) {
+          if (!inWin(P.segMs[i])) continue;
           const pDS=dsP[i];
           if (pDS<dsLo) dsLo=pDS;
           if (pDS>dsHi) dsHi=pDS;
@@ -1847,7 +1950,10 @@ function renderVisualization(DATA) {
       const yMin = winYMin, yMax = winYMax;
       const yS=p=>TG_PT+(1-(p-yMin)/(yMax-yMin))*pH;
       const yS2 = (winYMinDS !== null) ? (p=>TG_PT+(1-(p-winYMinDS)/(winYMaxDS-winYMinDS))*pH) : null;
-      const xS=i=>TG_PL+(i/N_SEG)*pW;
+      // Segment i of the primary spans [its start, next segment's start).
+      const N = P.N;
+      const segX1 = i => xT(P.segMs[i]);
+      const segX2 = i => xT(i + 1 < N ? P.segMs[i + 1] : P.endMs);
 
       tgSvg.appendChild(el('rect',{x:TG_PL,y:TG_PT,width:pW,height:pH,fill:'none',stroke:'#2a2a2a','stroke-width':'0.5'}));
       const GRID_STEPS=[0.01,0.02,0.05,0.1,0.2,0.5,1,2,5,10];
@@ -1870,31 +1976,28 @@ function renderVisualization(DATA) {
         const yl2=el('text',{x:tgEffW-4,y:TG_PT+6,'font-size':String(fs),fill:'rgba(255,255,255,.75)','text-anchor':'end'});
         yl2.textContent='PSI (DS)'; tgSvg.appendChild(yl2);
       }
-      const totMin=DATA.duration_s/60, te=totMin<=30?5:(totMin<=90?15:30);
-      const [sh2,sm2,ss3]=DATA.t_start_str.split(':').map(Number), sBase=sh2*3600+sm2*60+ss3;
-      for(let t=0;t<=DATA.duration_s;t+=te*60){
-        const xx=xS((t/DATA.duration_s)*N_SEG);
+      // Time ticks: every 5/15/30 min from the clock start, at their real time.
+      const totS=(tMax-tMin)/1000, totMin=totS/60, te=totMin<=30?5:(totMin<=90?15:30);
+      for(let t=0;t<=totS;t+=te*60){
+        const tick=tMin+t*1000, xx=xT(tick);
         tgSvg.appendChild(el('line',{x1:xx,x2:xx,y1:TG_H-TG_PB,y2:TG_H-TG_PB+3,stroke:'rgba(255,255,255,.35)','stroke-width':'0.5'}));
-        const tot=sBase+t, H2=Math.floor(tot/3600)%24, M2=Math.floor((tot%3600)/60);
         const lb=el('text',{x:xx,y:TG_H-4,'font-size':String(fs),fill:'rgba(255,255,255,.75)','text-anchor':'middle'});
-        lb.textContent=`${String(H2).padStart(2,'0')}:${String(M2).padStart(2,'0')}`; tgSvg.appendChild(lb);
+        lb.textContent=msToClock(tick).slice(0,5); tgSvg.appendChild(lb);
       }
       const yl=el('text',{x:4,y:TG_PT+6,'font-size':String(fs),fill:'rgba(255,255,255,.75)'}); yl.textContent='PSI'; tgSvg.appendChild(yl);
 
-      const pressures = smoothChk.checked ? DATA.segments.map(s=>s[4]) : DATA.rawPressures;
-      for(let i=0;i<N_SEG;i++){
-        const p=pressures[i], inW=(i>=winStart&&i<winEnd);
+      const pressures = lePressures(P);
+      for(let i=0;i<N;i++){
+        const p=pressures[i], inW=inWin(P.segMs[i]);
         const seg=el('line',{
-          x1:xS(i),y1:yS(p),x2:xS(i+1),y2:(i+1<N_SEG?yS(pressures[i+1]):yS(p)),
+          x1:segX1(i),y1:yS(p),x2:segX2(i),y2:(i+1<N?yS(pressures[i+1]):yS(p)),
           stroke:inW?_colorFor(p,vmin,vmax):'#dcdcdc',
           'stroke-width':inW?'2.0':'1.2','stroke-opacity':inW?'0.95':'0.55'
         });
         tgSvg.appendChild(seg);
       }
       if (showSecondary) {
-        const pressuresSec = smoothChk.checked
-          ? DATA.segments.map(s=>s[5]??0)
-          : (DATA.rawPressuresST.length ? DATA.rawPressuresST : DATA.segments.map(s=>s[5]??0));
+        const pressuresSec = secPressures(P);
 
         // Scale the LE vmin/vmax selection onto the secondary sensor's own full
         // range — no separate color control for it, just the same relative fraction.
@@ -1907,10 +2010,10 @@ function renderVisualization(DATA) {
         // DS gets its own independent Y-scale (right axis); Strut shares the LE axis.
         const ySec = secondaryType === 'ds' ? yS2 : yS;
 
-        for(let i=0;i<N_SEG;i++){
-          const p=pressuresSec[i], inW=(i>=winStart&&i<winEnd);
+        for(let i=0;i<N;i++){
+          const p=pressuresSec[i], inW=inWin(P.segMs[i]);
           const seg=el('line',{
-            x1:xS(i),y1:ySec(p),x2:xS(i+1),y2:(i+1<N_SEG?ySec(pressuresSec[i+1]):ySec(p)),
+            x1:segX1(i),y1:ySec(p),x2:segX2(i),y2:(i+1<N?ySec(pressuresSec[i+1]):ySec(p)),
             stroke:inW?_colorFor(p,vminSec,vmaxSec):'#dcdcdc',
             'stroke-width':inW?'2.0':'1.2','stroke-opacity':inW?'0.95':'0.55'
           });
@@ -1920,13 +2023,14 @@ function renderVisualization(DATA) {
 
       if (document.getElementById('showInterpChk').checked && DATA.interpMask) {
         let runStart = -1, runType = 0;
-        for (let i = 0; i <= N_SEG; i++) {
-          const type = i < N_SEG ? DATA.interpMask[i] : 0;
+        for (let i = 0; i <= N; i++) {
+          const type = i < N ? DATA.interpMask[i] : 0;
           if (type !== runType) {
             if (runType !== 0) {
+              const xa = segX1(runStart), xb = i < N ? segX1(i) : xT(P.endMs);
               tgSvg.appendChild(el('rect', {
-                x: String(xS(runStart)), y: String(TG_PT),
-                width: String(Math.max(1, xS(i) - xS(runStart))),
+                x: String(xa), y: String(TG_PT),
+                width: String(Math.max(1, xb - xa)),
                 height: String(pH), fill: INTERP_COLORS[runType],
               }));
             }
@@ -1935,8 +2039,8 @@ function renderVisualization(DATA) {
         }
       }
 
-      if(winStart>0){const v=el('line',{x1:xS(winStart),x2:xS(winStart),y1:TG_PT,y2:TG_H-TG_PB,stroke:'#888888','stroke-width':'1.2','stroke-dasharray':'4,2'});tgSvg.appendChild(v);}
-      if(winEnd<N_SEG){const v=el('line',{x1:xS(winEnd),x2:xS(winEnd),y1:TG_PT,y2:TG_H-TG_PB,stroke:'#888888','stroke-width':'1.2','stroke-dasharray':'4,2'});tgSvg.appendChild(v);}
+      if(winS>tMin){const v=el('line',{x1:xT(winS),x2:xT(winS),y1:TG_PT,y2:TG_H-TG_PB,stroke:'#888888','stroke-width':'1.2','stroke-dasharray':'4,2'});tgSvg.appendChild(v);}
+      if(winE<tMax){const v=el('line',{x1:xT(winE),x2:xT(winE),y1:TG_PT,y2:TG_H-TG_PB,stroke:'#888888','stroke-width':'1.2','stroke-dasharray':'4,2'});tgSvg.appendChild(v);}
       tgPlayhead=el('line',{y1:TG_PT,y2:TG_H-TG_PB,stroke:'#ffffff','stroke-width':'1.2','stroke-opacity':'0.85','pointer-events':'none'});
       tgSvg.appendChild(tgPlayhead);
       updateGraphPlayhead();
@@ -1948,11 +2052,10 @@ function renderVisualization(DATA) {
       function showTip(clientX){
         const r=tgSvg.getBoundingClientRect();
         const svgX=(clientX-r.left)*(tgEffW/r.width);
-        const idx=Math.max(0,Math.min(N_SEG-1,Math.round((svgX-TG_PL)/pW*N_SEG)));
+        const t=fracClock(Math.max(0,Math.min(1,(svgX-TG_PL)/pW)));
+        const idx=segAt(P,t);
         const psi=pressures[idx];
-        const tot=sBase+(idx/N_SEG)*DATA.duration_s;
-        const H3=Math.floor(tot/3600)%24, M3=Math.floor((tot%3600)/60), S3=Math.floor(tot%60);
-        const timeStr=`${String(H3).padStart(2,'0')}:${String(M3).padStart(2,'0')}:${String(S3).padStart(2,'0')}`;
+        const timeStr=msToClock(P.segMs[idx]);
         const psiST = showSecondary
           ? (smoothChk.checked ? (DATA.segments[idx][5]??0) : (DATA.rawPressuresST[idx]??0))
           : null;
@@ -2002,13 +2105,14 @@ function renderVisualization(DATA) {
       tgSvg.appendChild(msg);
     }
 
+    // ── 6b. Shared settings (F14): interpolation, strut, smoothing ─────────
     const interpChk = document.getElementById('showInterpChk');
     const interpKeyLbl = document.getElementById('interpKeyLbl');
     const updateInterpKeyVis = () => {
       interpKeyLbl.style.display = (DATA.hasTwoSensors && interpChk.checked) ? '' : 'none';
     };
     interpChk.checked = true;
-    interpChk.addEventListener('change', () => { updateInterpKeyVis(); drawTimeGraph(); });
+    interpChk.addEventListener('change', () => { updateInterpKeyVis(); drawTimeGraph(); }, LSN);
     updateInterpKeyVis();
 
     const strutLbl = document.getElementById('strutToggleLabel');
@@ -2018,41 +2122,47 @@ function renderVisualization(DATA) {
     document.getElementById('interpLegendSecondaryText').textContent = secondaryLabel;
     strutLbl.style.display = DATA.hasTwoSensors ? '' : 'none';
     strutChk.checked = true;
-    strutChk.addEventListener('change', drawTimeGraph);
+    strutChk.addEventListener('change', drawTimeGraph, LSN);
 
     const smoothLbl = document.getElementById('smoothToggleLabel');
     const smoothChk = document.getElementById('showSmoothChk');
     smoothLbl.style.display = DATA.noPressure ? 'none' : '';
     smoothChk.checked = true;
     smoothChk.addEventListener('change', () => {
-      polylines.forEach((pl, i) => {
-        pl._pressure = smoothChk.checked ? DATA.segments[i][4] : DATA.rawPressures[i];
+      riders.filter(r => r.hasPressure).forEach(r => {
+        r.layers.segs.forEach((pl, i) => {
+          pl._pressure = smoothChk.checked ? r.data.segments[i][4] : r.data.rawPressures[i];
+        });
       });
       computeWindowYRange();
       applyColors();
-    });
+    }, LSN);
 
-    // Segment states: 0 = outside the time window (grey, as v05),
-    // 1 = coloured trail (pressure colour; solid rider colour with no pressure),
-    // 2 = inside the window but not (yet) in the trail (faint grey: the primary
-    //     rider's preview is grey, not red, so it doesn't read as a third colour
-    //     next to the pressure gradient — decided 8 Dec 2026).
-    // With the playhead at the window end (the default) every in-window segment
-    // is state 1, i.e. exactly v05's look.
-    const RIDER_COLOR   = '#E8291C';   // solid trail when there's no pressure data
-    const PREVIEW_COLOR = '#dcdcdc';   // primary rider's untravelled track + playhead dot
-    const segState = new Int8Array(N_SEG).fill(-1);   // -1 = not styled yet
-    function segStateAt(i, lo, hi) {
-      if (i < winStart || i >= winEnd) return 0;
-      return (i >= lo && i < hi) ? 1 : 2;
+    // ── 6c. Map colouring ──────────────────────────────────────────────────
+    // A rider's colour range: the primary uses vmin/vmax directly; any other
+    // rider gets the same fraction of its own LE data range (design C).
+    function riderVRange(r) {
+      if (r === P) return [vmin, vmax];
+      const span = DATA.data_max - DATA.data_min;
+      const f0 = span ? (vmin - DATA.data_min) / span : 0;
+      const f1 = span ? (vmax - DATA.data_min) / span : 1;
+      const rs = r.data.data_max - r.data.data_min;
+      return [r.data.data_min + f0 * rs, r.data.data_min + f1 * rs];
     }
-    function styleSeg(i, st) {
-      const pl = polylines[i];
+    function segStateAt(r, i) {
+      const t = r.segMs[i];
+      if (!inWin(t)) return 0;
+      if (!headAtEnd && t >= nowMs) return 2;                         // not reached yet
+      if (tailsChk.checked && t < nowMs - TAIL_S * 1000) return 2;    // behind a short tail
+      return 1;
+    }
+    function styleSeg(r, i, st, vr) {
+      const pl = r.layers.segs[i];
       if (st === 0)      pl.setStyle({color:'#dcdcdc',weight:0.8,opacity:0.2});
-      else if (st === 2) pl.setStyle({color:PREVIEW_COLOR,weight:previewWeight(),opacity:0.3});
-      else pl.setStyle(DATA.noPressure
-        ? {color:RIDER_COLOR,weight:2,opacity:0.95}
-        : {color:_colorFor(pl._pressure,vmin,vmax),weight:2,opacity:0.95});
+      else if (st === 2) pl.setStyle({color:previewColor(r),weight:previewWeight(),opacity:0.3});
+      else pl.setStyle(r.hasPressure
+        ? {color:_colorFor(pl._pressure,vr[0],vr[1]),weight:2,opacity:0.95}
+        : {color:r.color,weight:2,opacity:0.95});
     }
     // The untravelled preview thins out as you zoom out: overlapping tacks
     // otherwise merge into a solid grey mass over the whole-track view.
@@ -2061,19 +2171,23 @@ function renderVisualization(DATA) {
       return z >= 16 ? 1.5 : z >= 14 ? 1 : z >= 13 ? 0.7 : 0.5;
     }
     map.on('zoomend', () => {
-      for (let i = 0; i < N_SEG; i++) if (segState[i] === 2) styleSeg(i, 2);
+      riders.forEach(r => {
+        for (let i = 0; i < r.N; i++) if (r.segState[i] === 2) styleSeg(r, i, 2);
+      });
     });
     // full=true restyles every segment (colour range / smoothing changed);
     // otherwise only segments whose state changed are touched (playback).
-    function paintTrail(full) {
-      const [lo, hi] = trailRange();
-      for (let i = 0; i < N_SEG; i++) {
-        const st = segStateAt(i, lo, hi);
-        if (full || st !== segState[i]) { styleSeg(i, st); segState[i] = st; }
-      }
+    function paintTrails(full) {
+      riders.forEach(r => {
+        const vr = riderVRange(r);
+        for (let i = 0; i < r.N; i++) {
+          const st = segStateAt(r, i);
+          if (full || st !== r.segState[i]) { styleSeg(r, i, st, vr); r.segState[i] = st; }
+        }
+      });
     }
     function applyColors() {
-      paintTrail(true);
+      paintTrails(true);
       if (DATA.noPressure) return;
       drawTimeGraph();
     }
@@ -2081,14 +2195,14 @@ function renderVisualization(DATA) {
     // ── 7. Slider drag events ──────────────────────────────────────────────
     let dragging=null;
     const startDrag=w=>e=>{e.preventDefault();dragging=w;};
-    thumbMin.addEventListener('mousedown', startDrag('min'));
-    thumbMin.addEventListener('touchstart',startDrag('min'),{passive:false});
-    thumbMax.addEventListener('mousedown', startDrag('max'));
-    thumbMax.addEventListener('touchstart',startDrag('max'),{passive:false});
-    tThumbS.addEventListener('mousedown',  startDrag('tStart'));
-    tThumbS.addEventListener('touchstart', startDrag('tStart'),{passive:false});
-    tThumbE.addEventListener('mousedown',  startDrag('tEnd'));
-    tThumbE.addEventListener('touchstart', startDrag('tEnd'),{passive:false});
+    thumbMin.addEventListener('mousedown', startDrag('min'), LSN);
+    thumbMin.addEventListener('touchstart',startDrag('min'),{passive:false, ...LSN});
+    thumbMax.addEventListener('mousedown', startDrag('max'), LSN);
+    thumbMax.addEventListener('touchstart',startDrag('max'),{passive:false, ...LSN});
+    tThumbS.addEventListener('mousedown',  startDrag('tStart'), LSN);
+    tThumbS.addEventListener('touchstart', startDrag('tStart'),{passive:false, ...LSN});
+    tThumbE.addEventListener('mousedown',  startDrag('tEnd'), LSN);
+    tThumbE.addEventListener('touchstart', startDrag('tEnd'),{passive:false, ...LSN});
 
     const getX=e=>e.touches?.length?e.touches[0].clientX:e.clientX;
     const onDrag=e=>{
@@ -2102,14 +2216,14 @@ function renderVisualization(DATA) {
         updateThumbs(); applyColors();
       } else {
         const r=timeWrap.getBoundingClientRect();
-        const idx=Math.round(Math.max(0,Math.min(1,(x-r.left)/r.width))*N_SEG);
-        if(dragging==='tStart') winStart=Math.min(idx,winEnd-1);
-        else                    winEnd=Math.max(idx,winStart+1);
+        const t=fracClock(Math.max(0,Math.min(1,(x-r.left)/r.width)));
+        if(dragging==='tStart') winS=Math.max(tMin,Math.min(t,winE-MIN_WIN_MS));
+        else                    winE=Math.min(tMax,Math.max(t,winS+MIN_WIN_MS));
         updateTimeThumbs(); windowChanged(); applyColors();
       }
     };
-    document.addEventListener('mousemove',onDrag);
-    document.addEventListener('touchmove',onDrag,{passive:false});
+    document.addEventListener('mousemove',onDrag,LSN);
+    document.addEventListener('touchmove',onDrag,{passive:false, ...LSN});
     const endDrag = () => {
       if (dragging==='tStart' || dragging==='tEnd') {
         computeWindowYRange();
@@ -2117,17 +2231,15 @@ function renderVisualization(DATA) {
       }
       dragging=null;
     };
-    document.addEventListener('mouseup',  endDrag);
-    document.addEventListener('touchend', endDrag);
-    _vis.cleanup = () => {
-      document.removeEventListener('mousemove',onDrag);
-      document.removeEventListener('touchmove',onDrag);
-    };
+    document.addEventListener('mouseup',  endDrag, LSN);
+    document.addEventListener('touchend', endDrag, LSN);
+    _vis.cleanup = () => listenAbort.abort();
 
     // ── 8. Preset buttons & keyboard shortcuts ─────────────────────────────
+    const resetWindow = () => { winS=tMin; winE=tMax; updateTimeThumbs(); windowChanged(); computeWindowYRange(); applyColors(); };
     document.getElementById('resetDefaults').onclick=()=>{vmin=DATA.default_min;vmax=DATA.default_max;updateThumbs();applyColors();};
     document.getElementById('resetData').onclick=()=>{vmin=DATA.data_min;vmax=DATA.data_max;updateThumbs();applyColors();};
-    document.getElementById('resetTime').onclick=()=>{winStart=0;winEnd=N_SEG;updateTimeThumbs();windowChanged();computeWindowYRange();applyColors();};
+    document.getElementById('resetTime').onclick=resetWindow;
 
     // ── CSV export ──
     const exportBtn = document.getElementById('exportCsv');
@@ -2167,54 +2279,21 @@ function renderVisualization(DATA) {
       if(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA')return;
       if(DATA.noPressure) return;
       if(e.key==='r'||e.key==='R'){vmin=DATA.default_min;vmax=DATA.default_max;updateThumbs();applyColors();}
-      else if(e.key==='t'||e.key==='T'){winStart=0;winEnd=N_SEG;updateTimeThumbs();windowChanged();computeWindowYRange();applyColors();}
+      else if(e.key==='t'||e.key==='T'){resetWindow();}
       else if(e.key==='f'||e.key==='F'){vmin=DATA.data_min;vmax=DATA.data_max;updateThumbs();applyColors();}
     };
-    document.addEventListener('keydown',onKey);
+    document.addEventListener('keydown',onKey,LSN);
 
-    // ── 8b. Playback (v6 step 3) ───────────────────────────────────────────
-    // The playhead is a time in seconds from session start (nowS), kept inside
-    // the time window. Map and graph positions use v05's segment-index scale,
-    // so the scrubber lines up with the graph and the time-window slider.
+    // ── 8b. Playback ───────────────────────────────────────────────────────
+    // The playhead (nowMs) is an absolute time on the shared clock, kept
+    // inside the time window. On load it sits at the window end, so the whole
+    // window is coloured (v05's look); Play from there restarts at the start.
     const SPEEDS = [1, 2, 4, 8, 16, 32, 64, 128];
     const TAIL_S = 300;                 // "Shorten tails": colour only the last 5 minutes
     const SCRUB_MAX = 10000;
-    const SS = DATA.seg_seconds;
-    const segEndS = i => (i + 1 < N_SEG ? SS[i + 1] : DATA.duration_s);
-    const winStartS = () => idxToSec(winStart);
-    const winEndS   = () => idxToSec(winEnd);
-    // Number of segments that start before t (binary search on seg_seconds).
-    function segsBefore(t) {
-      let lo = 0, hi = N_SEG;
-      while (lo < hi) { const m = (lo + hi) >> 1; if (SS[m] < t) lo = m + 1; else hi = m; }
-      return lo;
-    }
-    let nowS = winEndS();               // on load: at the window end → whole window coloured (v05 look)
+    let nowMs = winE;
     let headAtEnd = true;
     let playing = false, speed = 8, lastFrame = null, rafId = null;
-
-    // [lo, hi): segment range in the coloured trail.
-    function trailRange() {
-      const hi = headAtEnd ? winEnd : segsBefore(nowS);
-      const lo = tailsChk.checked ? segsBefore(nowS - TAIL_S) : 0;
-      return [lo, hi];
-    }
-    // Fractional segment index of the playhead (for x positions).
-    function headFracIdx() {
-      if (headAtEnd) return winEnd;
-      const n = segsBefore(nowS);
-      if (n === 0) return 0;
-      const i = n - 1, d = segEndS(i) - SS[i];
-      return i + (d > 0 ? Math.min(1, (nowS - SS[i]) / d) : 0);
-    }
-    function headLatLng() {
-      const n = segsBefore(nowS);
-      const i = Math.max(0, Math.min(N_SEG - 1, n - 1));
-      const [la1, lo1, la2, lo2] = DATA.segments[i];
-      const d = segEndS(i) - SS[i];
-      const f = n === 0 ? 0 : (d > 0 ? Math.max(0, Math.min(1, (nowS - SS[i]) / d)) : 0);
-      return [la1 + (la2 - la1) * f, lo1 + (lo2 - lo1) * f];
-    }
 
     const pbPanel = document.getElementById('playbackPanel');
     pbPanel.innerHTML = `
@@ -2238,43 +2317,41 @@ function renderVisualization(DATA) {
     const speedBox = pbPanel.querySelector('.pb-speeds');
     const tailsChk = pbPanel.querySelector('.pb-tails');
 
-    const headMarker = L.circleMarker([0, 0], {
-      radius: 7, color: '#000', weight: 2, fillColor: PREVIEW_COLOR, fillOpacity: 1,
-      pane: 'markerPane', interactive: false,
-    });
-
     function updateGraphPlayhead() {
       if (!tgPlayhead) return;
-      const pW = tgEffW - TG_PL - TG_PR;
-      const x = TG_PL + (headFracIdx() / N_SEG) * pW;
+      const x = xT(nowMs);
       tgPlayhead.setAttribute('x1', x); tgPlayhead.setAttribute('x2', x);
       tgPlayhead.setAttribute('visibility', headAtEnd ? 'hidden' : 'visible');
     }
 
     let scrubbing = false;
+    // Redraw everything that depends on the playhead, for every rider.
     function renderPlayhead() {
-      const ps = winStart / N_SEG * 100, pe = winEnd / N_SEG * 100;
-      const ph = headFracIdx() / N_SEG * 100;
+      const ps = clockFrac(winS) * 100, pe = clockFrac(winE) * 100;
+      const ph = clockFrac(nowMs) * 100;
       pbWindow.style.left = ps + '%'; pbWindow.style.width = (pe - ps) + '%';
       pbFill.style.left   = ps + '%'; pbFill.style.width   = Math.max(0, ph - ps) + '%';
       if (!scrubbing) scrub.value = Math.round(ph / 100 * SCRUB_MAX);
-      nowLbl.textContent = secToClock(nowS);
-      paintTrail(false);
+      nowLbl.textContent = msToClock(nowMs);
+      paintTrails(false);
       updateGraphPlayhead();
-      // The marker only appears once the playhead leaves the window end, so
-      // the default view stays exactly v05's.
-      if (headAtEnd) headMarker.remove();
-      else { headMarker.setLatLng(headLatLng()); if (!map.hasLayer(headMarker)) headMarker.addTo(map); }
+      // Markers only appear once the playhead leaves the window end (so the
+      // default view stays exactly v05's), and only while the rider has data.
+      riders.forEach(r => {
+        const m = r.layers.marker;
+        if (headAtEnd || !r.visible || nowMs < r.t0Ms || nowMs > r.endMs) m.remove();
+        else { m.setLatLng(riderPosAt(r, nowMs)); if (!map.hasLayer(m)) m.addTo(map); }
+      });
     }
     function seek(t) {
-      nowS = Math.max(winStartS(), Math.min(winEndS(), t));
-      headAtEnd = nowS >= winEndS();
+      nowMs = Math.max(winS, Math.min(winE, t));
+      headAtEnd = nowMs >= winE;
       renderPlayhead();
     }
     // Called after the time window changes: keep the playhead inside it, and
     // keep it pinned to the end if it was there.
     function windowChanged() {
-      seek(headAtEnd ? winEndS() : nowS);
+      seek(headAtEnd ? winE : nowMs);
     }
 
     const ICON_PLAY  = '<svg viewBox="0 0 10 10"><polygon points="1,0 10,5 1,10"/></svg>Play';
@@ -2286,7 +2363,7 @@ function renderVisualization(DATA) {
       playBtn.classList.toggle('on', p);
       if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
       if (p) {
-        if (headAtEnd) seek(winStartS());   // Play from the end restarts at the window start
+        if (headAtEnd) seek(winS);   // Play from the end restarts at the window start
         lastFrame = null;
         rafId = requestAnimationFrame(tick);
       }
@@ -2295,24 +2372,19 @@ function renderVisualization(DATA) {
       rafId = null;
       if (!playing) return;
       if (lastFrame !== null) {
-        seek(nowS + Math.min(ts - lastFrame, 250) / 1000 * speed);
+        seek(nowMs + Math.min(ts - lastFrame, 250) * speed);
         if (headAtEnd) { setPlaying(false); return; }
       }
       lastFrame = ts;
       rafId = requestAnimationFrame(tick);
     }
     playBtn.addEventListener('click', () => setPlaying(!playing));
-    pbPanel.querySelector('.pb-back').addEventListener('click', () => seek(nowS - 30));
-    pbPanel.querySelector('.pb-fwd').addEventListener('click',  () => seek(nowS + 30));
+    pbPanel.querySelector('.pb-back').addEventListener('click', () => seek(nowMs - 30000));
+    pbPanel.querySelector('.pb-fwd').addEventListener('click',  () => seek(nowMs + 30000));
 
     scrub.addEventListener('pointerdown', () => { scrubbing = true; });
-    const onPointerUp = () => { scrubbing = false; };
-    window.addEventListener('pointerup', onPointerUp);
-    scrub.addEventListener('input', () => {
-      const fi = scrub.value / SCRUB_MAX * N_SEG;
-      const i = Math.min(N_SEG - 1, Math.floor(fi));
-      seek(fi >= N_SEG ? DATA.duration_s : SS[i] + (fi - i) * (segEndS(i) - SS[i]));
-    });
+    window.addEventListener('pointerup', () => { scrubbing = false; }, LSN);
+    scrub.addEventListener('input', () => seek(fracClock(scrub.value / SCRUB_MAX)));
 
     SPEEDS.forEach(v => {
       const b = document.createElement('button');
@@ -2324,7 +2396,7 @@ function renderVisualization(DATA) {
       speed = v;
       speedBox.querySelectorAll('button').forEach(b => b.classList.toggle('on', +b.dataset.speed === v));
     }
-    tailsChk.addEventListener('change', () => paintTrail(false));
+    tailsChk.addEventListener('change', () => paintTrails(false));
 
     // Keyboard: Space = play/pause, ←/→ = ±10 s (Shift: ±1 min), [ / ] = speed.
     // Works in no-pressure mode too (unlike R / T / F).
@@ -2340,19 +2412,14 @@ function renderVisualization(DATA) {
         setPlaying(!playing);
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
-        seek(nowS + (e.shiftKey ? 60 : 10) * (e.key === 'ArrowLeft' ? -1 : 1));
+        seek(nowMs + (e.shiftKey ? 60000 : 10000) * (e.key === 'ArrowLeft' ? -1 : 1));
       } else if (e.key === ']' || e.key === '[') {
         const i = SPEEDS.indexOf(speed) + (e.key === ']' ? 1 : -1);
         if (i >= 0 && i < SPEEDS.length) setSpeed(SPEEDS[i]);
       }
     };
-    document.addEventListener('keydown', onPlayKey);
+    document.addEventListener('keydown', onPlayKey, LSN);
 
-    _vis.cleanupKeys = () => {
-      document.removeEventListener('keydown', onKey);
-      document.removeEventListener('keydown', onPlayKey);
-      window.removeEventListener('pointerup', onPointerUp);
-    };
     _vis.stopPlayback = () => { playing = false; if (rafId !== null) cancelAnimationFrame(rafId); rafId = null; };
     setSpeed(8);
     setPlaying(false);

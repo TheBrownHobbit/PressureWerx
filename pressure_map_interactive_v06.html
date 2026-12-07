@@ -848,6 +848,7 @@ body {
     <div style="padding:8px 10px; text-align:center;">
       <button id="exportCsv" type="button" style="display:none;">Export CSV</button>
       <button id="exportArchCsv" type="button" style="display:none;">Export Archive CSV</button>
+      <button id="exportAllZip" type="button" style="display:none;" title="One CSV per rider, zipped">Export all (ZIP)</button>
     </div>
 
   </div>
@@ -2461,6 +2462,42 @@ function renderVisualization(DATA) {
       _openArchModal();
     };
 
+    // ── Export all (ZIP): one CSV per rider (G) ──
+    // Rider 2's timestamps are moved by its alignment + offset, and the time
+    // column says so: timestamp_utc_estimated (no real times on either side)
+    // or timestamp_utc_offset_+12.5s (real times, shifted by hand).
+    function riderExport(r) {
+      if (r === P) return { rows: buildDataCsvRows(_vis), shiftMs: 0, tsHeader: null };
+      const shiftMs = r.t0Ms - (r.rawRecords[0].timestamp + FIT_EPOCH) * 1000;
+      let tsHeader = null;
+      if (r.estimatedTime || P.estimatedTime) tsHeader = 'timestamp_utc_estimated';
+      else if (shiftMs) tsHeader = `timestamp_utc_offset_${shiftMs > 0 ? '+' : '-'}${+(Math.abs(shiftMs) / 1000).toFixed(1)}s`;
+      return { rows: buildDataCsvRows(r, { shiftMs, tsHeader: tsHeader || undefined }), shiftMs, tsHeader };
+    }
+    async function buildComparisonZip() {
+      const zip = new JSZip();
+      const used = new Set();
+      riders.forEach(r => {
+        let base = r.name || 'rider';
+        while (used.has(base)) base += '_2';
+        used.add(base);
+        const { rows } = riderExport(r);
+        if (rows) zip.file(base + '_export.csv', rows.join('\n'));
+      });
+      return { name: P.name + '_comparison.zip', blob: await zip.generateAsync({ type: 'blob' }) };
+    }
+    _vis.buildComparisonZip = buildComparisonZip;
+    _vis.riderExport = riderExport;
+    const exportAllBtn = document.getElementById('exportAllZip');
+    exportAllBtn.style.display = 'none';
+    exportAllBtn.onclick = async () => {
+      const { name, blob } = await buildComparisonZip();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+
     const onKey=e=>{
       if(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA')return;
       if(DATA.noPressure) return;
@@ -2710,6 +2747,7 @@ function renderVisualization(DATA) {
     function renderRiderUI() {
       const comparing = riders.length > 1;
       visEl2.classList.toggle('comparing', comparing);
+      exportAllBtn.style.display = comparing ? '' : 'none';
       addRiderBtn.textContent = comparing ? 'Remove rider 2' : 'Add rider';
       ridersRow.innerHTML = ''; offsetRow.innerHTML = '';
       gapEl = null;
@@ -2828,7 +2866,10 @@ function renderVisualization(DATA) {
 }
 
 // ── Shared data-CSV builder (used by both Export CSV and Export Archive CSV) ─
-function buildDataCsvRows(vis) {
+// opts (Export all, rider 2): shiftMs moves every timestamp (alignment +
+// offset) and tsHeader names the time column so a shift is never hidden.
+function buildDataCsvRows(vis, opts = {}) {
+  const shiftMs = opts.shiftMs || 0;
   const recs = vis.rawRecords;
   if (!recs || !recs.length) return null;
 
@@ -2838,7 +2879,7 @@ function buildDataCsvRows(vis) {
   const secCol   = vis.secondaryType === 'ds' ? 'pressure_ds_psi' : 'pressure_st_psi';
   const hasLEAge = recs.some(r => r.age_le != null);
   const hasSTAge = recs.some(r => r.age_st != null);
-  const hdr = ['index', vis.estimatedTime ? 'timestamp_utc_estimated' : 'timestamp_utc', 'lat', 'lon', 'pressure_le_psi'];
+  const hdr = ['index', opts.tsHeader || (vis.estimatedTime ? 'timestamp_utc_estimated' : 'timestamp_utc'), 'lat', 'lon', 'pressure_le_psi'];
   if (has2) hdr.push(secCol);
   if (hasLEAge) hdr.push('le_age');
   if (hasSTAge) hdr.push('st_age');
@@ -2846,7 +2887,7 @@ function buildDataCsvRows(vis) {
   const rows = [hdr.join(',')];
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
-    const ts = new Date((r.timestamp + FIT_EPOCH) * 1000).toISOString();
+    const ts = new Date((r.timestamp + FIT_EPOCH) * 1000 + shiftMs).toISOString();
     const cols = [i + 1, ts, r.lat ?? '', r.lon ?? '', primaryKey ? (r[primaryKey] ?? '') : ''];
     if (has2) cols.push(r[secField] ?? '');
     if (hasLEAge) cols.push(r.age_le ?? '');

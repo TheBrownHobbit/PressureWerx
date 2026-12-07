@@ -1,6 +1,6 @@
 # Interactive Map Viewer v6 — Design Document
 
-**Status:** Design agreed, not yet started · **Date:** 8 Dec 2026
+**Status:** Built: steps 1–7 of §6 complete in `pressure_map_interactive_v06.html` (8 Dec 2026) · **Date:** 8 Dec 2026
 **Target file:** `pressure_map_interactive_v06.html`. This is a new file, built in steps. `v05` is left untouched as the reference.
 **Builds on:** `pressure_map_interactive_v05.html` (pressure viewer) and `course_comp.html` (multi-rider playback)
 

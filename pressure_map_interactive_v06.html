@@ -521,6 +521,45 @@ body {
   #vis .pb-speeds button:nth-child(n+5):not(.on) { display: none; }  /* keep 1–8× + current */
 }
 
+/* ── Rider comparison (v6 step 5) — only visible once rider 2 is added ─── */
+#vis .pb-riders, #vis .pb-offset { display: none; }
+#vis.comparing .pb-riders { display: flex; }
+#vis.comparing .pb-offset { display: flex; }
+#vis .pb-riders {
+  align-items: center; flex-wrap: wrap; gap: 18px;
+  margin: 2px 0 0; font-size: 12px; color: var(--muted);
+}
+#vis .pb-rider { display: inline-flex; align-items: center; gap: 6px; user-select: none; }
+#vis label.pb-rider { cursor: pointer; }
+#vis .pb-rider input { cursor: pointer; accent-color: #aaa; margin: 0; }
+#vis .pb-rider .sw { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+#vis .pb-rider strong { color: var(--brand-ink); font-weight: 600; }
+#vis .pb-rider.off .sw { opacity: .3; }
+#vis .pb-rider.off strong { color: var(--muted); text-decoration: line-through; }
+#vis .est-badge {
+  font-size: 9px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase;
+  padding: 1px 5px; border-radius: 3px; border: 1px solid #ffc21a; color: #ffc21a;
+}
+#vis .pb-offset { align-items: center; flex-wrap: wrap; gap: 0; margin-top: 4px; }
+#vis .pb-offset button { margin-top: 0; padding: 4px 8px; margin-right: 3px; }
+#vis .offset-val {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 12px; color: var(--brand-ink);
+  min-width: 92px; text-align: center;
+}
+#vis .pb-offset .info { margin: 0 0 0 6px; }
+.leaflet-tooltip.rider-label {
+  font-family: 'Barlow', sans-serif; font-weight: 600; font-size: 11px;
+  background: rgba(10,10,10,.85); border-width: 1px; border-style: solid;
+}
+.leaflet-tooltip.rider-label-0 { border-color: #E8291C; color: #ff8a80; }
+.leaflet-tooltip.rider-label-1 { border-color: #2fb4ff; color: #9ad9ff; }
+/* While comparing, "Remove rider 2" needs header room: the File item goes
+   (both names are in the rider row) and the stats stay on one line each. */
+#vis.comparing .meta-strip > span:first-child { display: none; }
+#vis.comparing .meta-strip > span { white-space: nowrap; }
+/* No rider comparison on mobile or touch screens (H, §4.6). */
+@media (max-width: 768px), (pointer: coarse) { #addRiderBtn { display: none; } }
+
 /* ── Mobile ────────────────────────────────────────────────────────────── */
 @media (max-width: 600px) {
   .dropzone { min-height: clamp(120px, 25vw, 180px); padding: 20px 16px; }
@@ -742,6 +781,8 @@ body {
         <span class="meta-sm-hide">Distance <strong id="metaDist">—</strong></span>
         <span>Mean <strong id="metaMean">—</strong></span>
       </div>
+      <button class="load-diff" id="addRiderBtn" type="button" title="Compare with one other rider's session (FIT, ZIP, CSV or GPX)">Add rider</button>
+      <input type="file" id="riderFileInput" accept=".fit,.zip,.csv,.gpx" style="display:none" aria-label="Choose rider 2's file">
       <button class="load-diff" id="loadDiff" type="button">Load different file</button>
       <span id="visDropError" class="vis-drop-error" aria-live="polite"></span>
     </div>
@@ -1494,6 +1535,49 @@ function parseGpx(text) {
 // ── Main file handler ────────────────────────────────────────────────────────
 let _fileLoading = false;   // re-entrancy guard against overlapping drops
 
+// Parse any supported file into a processed session (DATA). tz: undefined →
+// look the timezone up from the GPS location; a string/null → use as given
+// (rider 2 is shown in the primary session's timezone).
+async function loadSessionData(file, tz) {
+  const lookup = async records => tz !== undefined ? { tz, source: null } : await lookupSessionTz(records);
+  if (file.name.toLowerCase().endsWith('.csv')) {
+    const text               = await file.text();
+    const parsed              = parseCSVFile(text, file.name);
+    const { records, sessionName } = parsed;
+    if (!records.length) throw new Error('File contained no data records');
+    const tzInfo             = await lookup(records);
+    const DATA               = processRecords(records, tzInfo.tz);
+    DATA.tzSource            = tzInfo.source;
+    if (sessionName) DATA.t_date_str = sessionName;
+    DATA._rawRecords         = records;
+    DATA.isArchive           = !!parsed.isArchive;
+    DATA.archMetadata        = parsed.archMetadata || null;
+    DATA.sensorIds           = parsed.sensorIds || null;
+    return DATA;
+  } else if (file.name.toLowerCase().endsWith('.gpx')) {
+    const text                       = await file.text();
+    const { records, estimatedTime } = parseGpx(text);
+    // Untimed GPX: times are elapsed, so no timezone applies.
+    const tzInfo             = estimatedTime ? { tz: null, source: null } : await lookup(records);
+    const DATA               = processRecords(records, tzInfo.tz);
+    DATA.tzSource            = tzInfo.source;
+    DATA._rawRecords         = records;
+    DATA.sourceType          = 'gpx';
+    DATA.estimatedTime       = estimatedTime;
+    if (estimatedTime) DATA.t_date_str = 'No timestamps (elapsed time)';
+    return DATA;
+  } else {
+    const ab             = await extractFit(file);
+    const { records }    = parseFit(ab);
+    if (!records.length) throw new Error('File contained no data records');
+    const tzInfo         = await lookup(records);
+    const DATA           = processRecords(records, tzInfo.tz);
+    DATA.tzSource        = tzInfo.source;
+    DATA._rawRecords     = records;
+    return DATA;
+  }
+}
+
 async function handleFile(file) {
   if (_fileLoading) return;
   _fileLoading = true;
@@ -1501,42 +1585,7 @@ async function handleFile(file) {
   _setError('');
   document.getElementById('metaFile').textContent = file.name;
   try {
-    if (file.name.toLowerCase().endsWith('.csv')) {
-      const text               = await file.text();
-      const parsed              = parseCSVFile(text, file.name);
-      const { records, sessionName } = parsed;
-      if (!records.length) throw new Error('File contained no data records');
-      const tzInfo             = await lookupSessionTz(records);
-      const DATA               = processRecords(records, tzInfo.tz);
-      DATA.tzSource            = tzInfo.source;
-      if (sessionName) DATA.t_date_str = sessionName;
-      DATA._rawRecords         = records;
-      DATA.isArchive           = !!parsed.isArchive;
-      DATA.archMetadata        = parsed.archMetadata || null;
-      DATA.sensorIds           = parsed.sensorIds || null;
-      renderVisualization(DATA);
-    } else if (file.name.toLowerCase().endsWith('.gpx')) {
-      const text                       = await file.text();
-      const { records, estimatedTime } = parseGpx(text);
-      // Untimed GPX: times are elapsed, so no timezone applies.
-      const tzInfo             = estimatedTime ? { tz: null, source: null } : await lookupSessionTz(records);
-      const DATA               = processRecords(records, tzInfo.tz);
-      DATA.tzSource            = tzInfo.source;
-      DATA._rawRecords         = records;
-      DATA.sourceType          = 'gpx';
-      DATA.estimatedTime       = estimatedTime;
-      if (estimatedTime) DATA.t_date_str = 'No timestamps (elapsed time)';
-      renderVisualization(DATA);
-    } else {
-      const ab             = await extractFit(file);
-      const { records }    = parseFit(ab);
-      if (!records.length) throw new Error('File contained no data records');
-      const tzInfo         = await lookupSessionTz(records);
-      const DATA           = processRecords(records, tzInfo.tz);
-      DATA.tzSource        = tzInfo.source;
-      DATA._rawRecords     = records;
-      renderVisualization(DATA);
-    }
+    renderVisualization(await loadSessionData(file));
   } catch (err) {
     console.error('[PressureWerx]', err);
     _setError(err.message || 'Failed to parse file — is this a valid FIT, GPX or PressureWerx CSV?');
@@ -1545,6 +1594,43 @@ async function handleFile(file) {
     _fileLoading = false;
   }
 }
+
+// ── Rider 2 (v6 step 5) ──────────────────────────────────────────────────────
+// No comparison on phones / touch screens (H, §4.6) — same test as the CSS.
+const _comparisonBlocked = () => window.matchMedia('(max-width: 768px), (pointer: coarse)').matches;
+
+async function handleRiderFile(file) {
+  if (_fileLoading || !_vis || !_vis.addRider) return;
+  if (_comparisonBlocked()) return;
+  const n = file.name.toLowerCase();
+  if (!/\.(fit|zip|csv|gpx)$/.test(n)) { _setError('Rider 2 must be a .fit, .zip, .csv, or .gpx file'); return; }
+  _fileLoading = true;
+  _showProcessing(true);
+  _setError('');
+  try {
+    const P = _vis.riders[0];
+    _vis.addRider(await loadSessionData(file, P.data.tz || null), file.name);
+  } catch (err) {
+    console.error('[PressureWerx]', err);
+    _setError(err.message || "Failed to read rider 2's file");
+  } finally {
+    _showProcessing(false);
+    _fileLoading = false;
+  }
+}
+document.getElementById('addRiderBtn').addEventListener('click', () => {
+  if (!_vis || !_vis.addRider) return;
+  _setError('');
+  if (_vis.riders.length > 1) { _vis.removeRider2(); return; }
+  if (_comparisonBlocked()) return;
+  const inp = document.getElementById('riderFileInput');
+  inp.value = '';
+  inp.click();
+});
+document.getElementById('riderFileInput').addEventListener('change', e => {
+  const f = e.target.files[0];
+  if (f) handleRiderFile(f);
+});
 
 // ── Colour scale (RdYlBu_r) ──────────────────────────────────────────────────
 const STOPS = [
@@ -1648,6 +1734,7 @@ function _teardownVis() {
     if (_vis.cleanupKeys) _vis.cleanupKeys();
     if (_vis.stopPlayback) _vis.stopPlayback();
   }
+  document.getElementById('vis').classList.remove('comparing');
   _vis = null;
 }
 
@@ -1667,6 +1754,8 @@ function renderVisualization(DATA) {
   _vis.estimatedTime = !!DATA.estimatedTime;
   document.getElementById('pressureControlsPanel').style.display = '';
   document.getElementById('timeWindowPanel').style.display = '';
+  document.getElementById('addRiderBtn').textContent = 'Add rider';
+  document.getElementById('vis').classList.remove('comparing');
 
   // ── 2. Show vis panel, hide landing ────────────────────────────────────
   document.getElementById('landing').style.display = 'none';
@@ -1837,15 +1926,23 @@ function renderVisualization(DATA) {
 
     // Per-rider map layers: one polyline per segment (restyled individually),
     // plus a playhead marker (shown only while the playhead is off the end).
+    // Segment tooltip text; rider 2's carries its name.
+    function segTooltip(r, i) {
+      const ts = msToClock(r.segMs[i]);
+      const body = r.data.noPressure ? ts : `${r.layers.segs[i]._pressure.toFixed(2)} PSI  ${ts}`;
+      return r === P ? body : `${r.name} · ${body}`;
+    }
     function buildRiderLayers(r) {
       const D = r.data;
+      // The primary's segments go straight on the map (as v05); rider 2's go
+      // in a layer group so "Show rider 2" can hide them in one step.
+      const target = r === P ? map : (r.layers.group = L.layerGroup().addTo(map));
       r.layers.segs = D.segments.map(([la1,lo1,la2,lo2,p], i) => {
-        const pl = L.polyline([[la1,lo1],[la2,lo2]], { weight:2, opacity:0.95 }).addTo(map);
+        const pl = L.polyline([[la1,lo1],[la2,lo2]], { weight:2, opacity:0.95 }).addTo(target);
         pl._pressure = p;
-        const ts = msToClock(r.segMs[i]);
-        pl.bindTooltip(D.noPressure ? ts : `${p.toFixed(2)} PSI  ${ts}`, {sticky:true});
         return pl;
       });
+      r.layers.segs.forEach((pl, i) => pl.bindTooltip(segTooltip(r, i), {sticky:true}));
       r.segState = new Int8Array(r.N).fill(-1);   // -1 = not styled yet
       r.layers.marker = L.circleMarker([0, 0], {
         radius: 7, color: '#000', weight: 2, fillColor: previewColor(r), fillOpacity: 1,
@@ -1878,7 +1975,8 @@ function renderVisualization(DATA) {
     const xT = t => TG_PL + clockFrac(t) * (tgEffW - TG_PL - TG_PR);
 
     // Hovering a map segment marks its time on the graph.
-    riders.filter(r => r.hasPressure).forEach(r => {
+    function addSegHover(r) {
+      if (!r.hasPressure) return;
       r.layers.segs.forEach((pl,i)=>{
         pl.on('mouseover',()=>{
           tgSvg.querySelector('#map-cursor')?.remove();
@@ -1887,7 +1985,8 @@ function renderVisualization(DATA) {
         });
         pl.on('mouseout',()=>tgSvg.querySelector('#map-cursor')?.remove());
       });
-    });
+    }
+    riders.forEach(addSegHover);
 
     function _snapRange(lo, hi, fallbackLo, fallbackHi, snap, minSpan) {
       if (!isFinite(lo) || !isFinite(hi)) { lo = fallbackLo; hi = fallbackHi; }
@@ -2297,6 +2396,7 @@ function renderVisualization(DATA) {
 
     const pbPanel = document.getElementById('playbackPanel');
     pbPanel.innerHTML = `
+      <div class="pb-riders"></div>
       <div class="pb-scrub-wrap">
         <div class="pb-track"></div><div class="pb-window"></div><div class="pb-fill"></div>
         <input type="range" class="pb-scrub" min="0" max="${SCRUB_MAX}" step="1" value="${SCRUB_MAX}" aria-label="Playback time">
@@ -2308,7 +2408,8 @@ function renderVisualization(DATA) {
         <span class="pb-label">Speed</span><span class="pb-speeds" title="Playback speed ([ / ])"></span>
         <label class="interp-toggle-label" title="Colour only the last ${TAIL_S / 60} minutes behind the playhead"><input type="checkbox" class="pb-tails"> Shorten tails</label>
         <span class="pb-now">Now: <strong>—</strong></span>
-      </div>`;
+      </div>
+      <div class="pb-offset"></div>`;
     const scrub    = pbPanel.querySelector('.pb-scrub');
     const pbWindow = pbPanel.querySelector('.pb-window');
     const pbFill   = pbPanel.querySelector('.pb-fill');
@@ -2421,6 +2522,156 @@ function renderVisualization(DATA) {
     document.addEventListener('keydown', onPlayKey, LSN);
 
     _vis.stopPlayback = () => { playing = false; if (rafId !== null) cancelAnimationFrame(rafId); rafId = null; };
+
+    // ── 8c. Rider 2: add / remove / offset / show (v6 step 5) ──────────────
+    const visEl2      = document.getElementById('vis');
+    const ridersRow   = pbPanel.querySelector('.pb-riders');
+    const offsetRow   = pbPanel.querySelector('.pb-offset');
+    const addRiderBtn = document.getElementById('addRiderBtn');
+    const OFFSET_STEPS = [-3600, -60, -10, -1, -0.5, null, 0.5, 1, 10, 60, 3600];   // B7
+    const stepLabel = v => (v < 0 ? '−' : '+') +
+      (Math.abs(v) === 3600 ? '1 h' : Math.abs(v) === 60 ? '1 m' : Math.abs(v) + ' s');
+    function fmtOffset(sec) {
+      const sign = sec > 0 ? '+' : sec < 0 ? '−' : '±';
+      sec = Math.abs(sec);
+      const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+      const sStr = Number.isInteger(s) ? String(s).padStart(2, '0') : s.toFixed(1).padStart(4, '0');
+      return sign + (h ? h + 'h ' + String(m).padStart(2, '0') : m) + 'm ' + sStr + 's';
+    }
+    // Local date for an absolute time (for the overlap message).
+    function localDate(ms) {
+      const tzOff = DATA.tz ? _tzOffsetSec(ms, DATA.tz) * 1000 : 0;
+      const d = new Date(ms + tzOff);
+      return `${['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][d.getUTCDay()]} ${d.getUTCDate()} ${['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][d.getUTCMonth()]}`;
+    }
+    // Local HH:MM using the UTC offset at that instant (msToClock uses the
+    // primary's start offset, which is off by an hour across a DST change).
+    function localHM(ms) {
+      const d = new Date(ms + (DATA.tz ? _tzOffsetSec(ms, DATA.tz) * 1000 : 0));
+      return String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0');
+    }
+    const windowIsFull = () => winS <= tMin && winE >= tMax;
+    // After the clock changes (rider added/removed/shifted): a full window
+    // stays full; otherwise it's kept, clamped to the new clock.
+    function clockChanged(wasFull) {
+      computeClock();
+      if (wasFull) { winS = tMin; winE = tMax; }
+      else {
+        winS = Math.max(winS, tMin); winE = Math.min(winE, tMax);
+        if (winE - winS < MIN_WIN_MS) { winS = tMin; winE = tMax; }
+      }
+      updateTimeThumbs();
+      windowChanged();
+      computeWindowYRange();
+      applyColors();
+    }
+    function setRiderLabels() {
+      riders.forEach((r, k) => {
+        const m = r.layers.marker;
+        m.unbindTooltip();
+        if (riders.length > 1) {
+          const dir = k === 0 ? 'left' : 'right';   // labels on opposite sides
+          m.bindTooltip(r.name, { permanent: true, direction: dir, offset: dir === 'left' ? [-8, 0] : [8, 0],
+                                  className: `rider-label rider-label-${k}` });
+        }
+      });
+    }
+    function setVisible(r, on) {
+      r.visible = on;
+      if (r.layers.group) on ? r.layers.group.addTo(map) : r.layers.group.remove();
+      renderRiderUI();
+      renderPlayhead();
+    }
+    function renderRiderUI() {
+      const comparing = riders.length > 1;
+      visEl2.classList.toggle('comparing', comparing);
+      addRiderBtn.textContent = comparing ? 'Remove rider 2' : 'Add rider';
+      ridersRow.innerHTML = ''; offsetRow.innerHTML = '';
+      if (!comparing) return;
+      riders.forEach(r => {
+        const el = document.createElement(r === P ? 'span' : 'label');
+        el.className = 'pb-rider' + (r.visible ? '' : ' off');
+        if (r !== P) {
+          el.title = 'Show / hide rider 2';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox'; cb.checked = r.visible;
+          cb.addEventListener('change', () => setVisible(r, cb.checked));
+          el.appendChild(cb);
+        }
+        const sw = document.createElement('i'); sw.className = 'sw'; sw.style.background = r.color;
+        const nm = document.createElement('strong'); nm.textContent = r.name;
+        el.append(sw, nm);
+        if (r.estimatedTime) {
+          const b = document.createElement('span'); b.className = 'est-badge'; b.textContent = 'est.';
+          b.title = 'No timestamps in this file — 1 point per second assumed';
+          el.appendChild(b);
+        }
+        ridersRow.appendChild(el);
+      });
+      // Offset row for rider 2 (B6 / B7)
+      const r = riders[1];
+      const lbl = document.createElement('span'); lbl.className = 'pb-label'; lbl.style.marginLeft = '0';
+      lbl.textContent = r.name + ' offset'; offsetRow.appendChild(lbl);
+      OFFSET_STEPS.forEach(v => {
+        if (v === null) {
+          const val = document.createElement('span'); val.className = 'offset-val';
+          val.textContent = fmtOffset(r.offsetS); offsetRow.appendChild(val); return;
+        }
+        const b = document.createElement('button'); b.type = 'button'; b.textContent = stepLabel(v);
+        b.addEventListener('click', () => applyOffset(r, Math.round((r.offsetS + v) * 10) / 10));
+        offsetRow.appendChild(b);
+      });
+      const reset = document.createElement('button'); reset.type = 'button'; reset.textContent = 'Reset';
+      reset.addEventListener('click', () => applyOffset(r, 0));
+      offsetRow.appendChild(reset);
+      const info = document.createElement('span'); info.className = 'info';
+      info.textContent = r.estimatedTime
+        ? `est. — no timestamps, 1 point/s assumed; start aligned with ${P.name}. Adjust to line up.`
+        : P.estimatedTime
+          ? `${P.name} has no timestamps — placed by elapsed time. Adjust to line up.`
+          : 'Real timestamps — shift only if the two clocks disagree.';
+      offsetRow.appendChild(info);
+    }
+    function applyOffset(r, sec) {
+      const wasFull = windowIsFull();
+      setRiderOffset(r, sec);
+      r.layers.segs.forEach((pl, i) => pl.setTooltipContent(segTooltip(r, i)));
+      renderRiderUI();
+      clockChanged(wasFull);
+    }
+
+    _vis.addRider = (DATA2, fileName) => {
+      if (riders.length >= 2) throw new Error('Only one extra rider can be compared');
+      const r = makeRider(DATA2, 1, fileName);
+      // Alignment: real timestamps when both have them (B5). With no times on
+      // either side, rider 2 starts with the primary and is adjusted by hand
+      // (B7, Q2, Q3) — no overlap check is possible then.
+      if (r.estimatedTime || P.estimatedTime) { r.baseT0Ms = P.t0Ms; setRiderOffset(r, 0); }
+      else if (r.endMs <= P.t0Ms || r.t0Ms >= P.endMs) {
+        const span = x => {
+          const sameDay = localDate(x.t0Ms) === localDate(P.t0Ms) && localDate(r.t0Ms) === localDate(P.t0Ms);
+          return (sameDay ? '' : localDate(x.t0Ms) + ' ') + localHM(x.t0Ms) + '–' + localHM(x.endMs);
+        };
+        throw new Error(`Rider 2's activity (${span(r)}) doesn't overlap the primary session (${span(P)})`);
+      }
+      const wasFull = windowIsFull();
+      riders.push(r);
+      buildRiderLayers(r);
+      addSegHover(r);
+      setRiderLabels();
+      renderRiderUI();
+      clockChanged(wasFull);
+    };
+    _vis.removeRider2 = () => {
+      if (riders.length < 2) return;
+      const r = riders.pop();
+      r.layers.group.remove();
+      r.layers.marker.remove();
+      const wasFull = windowIsFull();
+      setRiderLabels();
+      renderRiderUI();
+      clockChanged(wasFull);
+    };
     setSpeed(8);
     setPlaying(false);
 

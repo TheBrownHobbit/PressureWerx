@@ -64,7 +64,7 @@ I or J. Those letters were skipped when it was drafted; nothing is missing.)
 
 | Decision |
 |---|
-| **The heat map covers the whole time window by default** (exactly v05's look), up to the playhead. **On load the playhead sits at the end of the window**, so the whole window is coloured, as in v05; pressing Play starts from the window start. A single **"Shorten tails"** checkbox (off by default) limits the coloured part to the **last 5 minutes** behind the playhead. Track outside the coloured part is drawn faintly in the **rider colour**. Decided in Q1. |
+| **The heat map covers the whole time window by default** (exactly v05's look), up to the playhead. **On load the playhead sits at the end of the window**, so the whole window is coloured, as in v05; pressing Play starts from the window start. A single **"Shorten tails"** checkbox (off by default) limits the coloured part to the **last 5 minutes** behind the playhead. Track outside the coloured part is drawn faintly: **grey for the primary rider** (red next to the pressure gradient read as a third colour; decided 8 Dec 2026 while building step 3), rider colour for rider 2. Decided in Q1. |
 | The trail colour comes from each rider's **leading-edge (LE) sensor**. Strut/DS never colours the map (same as v05). |
 | **Keep the single colour-range slider.** It is shown in the primary rider's LE PSI, and **applies to every sensor as the same percentage of that sensor's own data range**. This is exactly how v05 already maps LE onto Strut/DS (`renderVisualization`, around line 1704). Each sensor therefore keeps its own scale (different wings run different pressures) while one control moves them all. |
 | **Riders with no pressure data** (GPX, or FIT without a sensor) draw their trail in **solid rider colour**. |
@@ -180,11 +180,11 @@ never ambiguous. Exports stay in UTC.
 
 From bottom to top:
 
-1. **Faint full track**, rider colour, low opacity. Outside the time window it is the same grey as v05.
+1. **Faint full track**, low opacity: **grey for the primary rider**, rider colour for rider 2. Outside the time window it is the same grey as v05 (thinner and fainter than the in-window preview).
 2. **Trail**, inside the window only, ending at the playhead. Each piece is coloured by that rider's
    LE pressure, using `_colorFor(p, vminRider, vmaxRider)`. `vminRider` / `vmaxRider` come from
    the slider percentage applied to that rider's LE data range. No pressure → solid rider colour.
-3. **Marker + name label** in rider colour (labels on opposite sides, as in `course_comp.html`).
+3. **Marker + name label**: the primary rider's dot is **grey** (with no label while it rides alone); rider 2's is in rider colour (labels on opposite sides, as in `course_comp.html`). The marker is hidden while the playhead sits at the window end, so the default view matches v05.
 
 **Trail length:** whole window by default; the "Shorten tails" checkbox limits it to 5 minutes (`TAIL_S = 300`, one constant so it is easy to tune). Decided in Q1.
 

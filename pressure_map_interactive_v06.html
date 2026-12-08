@@ -567,6 +567,12 @@ body {
   font-family: 'Barlow', sans-serif; font-weight: 600; font-size: 11px;
   background: rgba(10,10,10,.85); border-width: 1px; border-style: solid;
 }
+.leaflet-tooltip.gap-label {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-weight: 600; font-size: 11px;
+  font-variant-numeric: tabular-nums; color: #e8e8e8;
+  background: rgba(10,10,10,.85); border: 1px solid #8c8c8c; padding: 1px 5px; box-shadow: none;
+}
+.leaflet-tooltip.gap-label::before { display: none; }   /* no pointer arrow */
 .leaflet-tooltip.rider-label-0 { border-color: #E8291C; color: #ff8a80; }
 .leaflet-tooltip.rider-label-1 { border-color: #2fb4ff; color: #9ad9ff; }
 /* While comparing, "Remove rider 2" needs header room: the File item goes
@@ -2656,12 +2662,16 @@ function renderVisualization(DATA) {
       });
       const both = live.length === 2;
       const a = both && riderPosAt(live[0], nowMs), b = both && riderPosAt(live[1], nowMs);
-      if (gapEl) gapEl.textContent = both
-        ? Math.round(distM(a, b)).toLocaleString('en-NZ') + ' m'
-        : '—';
-      // Medium-grey line joining the two riders' dots (toggle next to "Apart").
-      if (both && showGapLine) { gapLine.setLatLngs([a, b]); if (!map.hasLayer(gapLine)) gapLine.addTo(map); }
-      else gapLine.remove();
+      const gapTxt = both ? Math.round(distM(a, b)).toLocaleString('en-NZ') + ' m' : '—';
+      if (gapEl) gapEl.textContent = gapTxt;
+      // Medium-grey line joining the two riders' dots (toggle next to "Apart"),
+      // with the distance apart shown at its midpoint.
+      if (both && showGapLine) {
+        gapLine.setLatLngs([a, b]);
+        if (!map.hasLayer(gapLine)) gapLine.addTo(map);
+        gapLabel.setLatLng([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]).setContent(gapTxt);
+        if (!map.hasLayer(gapLabel)) gapLabel.addTo(map);
+      } else { gapLine.remove(); gapLabel.remove(); }
     }
     let gapEl = null;
     let showGapLine = true;
@@ -2669,6 +2679,8 @@ function renderVisualization(DATA) {
     map.createPane('gapLinePane').style.zIndex = 450;
     const gapLine = L.polyline([], { color: '#8c8c8c', weight: 3, opacity: 1, interactive: false,
                                      pane: 'gapLinePane', renderer: L.svg({ pane: 'gapLinePane' }) });
+    const gapLabel = L.tooltip({ permanent: true, direction: 'center', interactive: false,
+                                 className: 'gap-label', opacity: 1 });
 
     function renderPlayhead() {
       const ps = clockFrac(winS) * 100, pe = clockFrac(winE) * 100;
@@ -2939,7 +2951,7 @@ function renderVisualization(DATA) {
     _vis.removeRider2 = () => {
       if (riders.length < 2) return;
       const r = riders.pop();
-      gapLine.remove();
+      gapLine.remove(); gapLabel.remove();
       r.layers.group.remove();
       r.layers.marker.remove();
       r.layers.hoverDot.remove();

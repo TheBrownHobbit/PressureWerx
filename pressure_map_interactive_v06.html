@@ -1956,6 +1956,11 @@ function renderVisualization(DATA) {
         return pl;
       });
       r.layers.segs.forEach((pl, i) => pl.bindTooltip(segTooltip(r, i), {sticky:true}));
+      // TRIAL: an outline ("casing") under each of rider 2's segments, in a
+      // pane below every trail; invisible unless the chosen style uses it.
+      if (r !== P) r.layers.casing = D.segments.map(([la1,lo1,la2,lo2]) =>
+        L.polyline([[la1,lo1],[la2,lo2]], { pane:'r2case', renderer:caseRenderer, interactive:false,
+                                            weight:5, opacity:0, color:'#000' }).addTo(target));
       r.segState = new Int8Array(r.N).fill(-1);   // -1 = not styled yet
       dashRider(r);
       r.layers.marker = L.circleMarker([0, 0], {
@@ -1973,16 +1978,42 @@ function renderVisualization(DATA) {
     // with a running dashOffset measured in screen pixels; it is recomputed
     // on zoom, because pixel lengths change with zoom. Dash options merge into
     // the path's options, so styleSeg's colour/weight changes keep them.
-    const MAP_DASH = '6,4', MAP_DASH_LEN = 10;
+    // TRIAL (branch map-style-trials): rider 2 map styles, switchable live.
+    const R2_STYLES = {
+      dash:        { label: 'Dashed',              dash: '6,4',   len: 10 },
+      dots:        { label: 'Dotted',              dash: '0.1,6', len: 6.1, dotW: 3.5 },
+      plain:       { label: 'Solid (as rider 1)' },
+      caseDark:    { label: 'Solid, dark outline', casing: '#000000', caseOp: 0.8 },
+      caseLight:   { label: 'Solid, white outline', casing: '#ffffff', caseOp: 0.9 },
+      dashCase:    { label: 'Dashed, dark outline', dash: '6,4', len: 10, casing: '#000000', caseOp: 0.8 },
+    };
+    let r2Style = 'dash';
+    map.createPane('r2case').style.zIndex = 399;          // just under overlayPane (400)
+    const caseRenderer = L.svg({ pane: 'r2case' });
     function dashRider(r) {
       if (r === P || !r.layers.segs) return;
+      const S = R2_STYLES[r2Style];
+      if (!S.dash) { r.layers.segs.forEach(pl => pl.setStyle({ dashArray: null, dashOffset: null })); return; }
       let off = 0;
       for (const pl of r.layers.segs) {
-        pl.setStyle({ dashArray: MAP_DASH, dashOffset: String(-off) });
+        pl.setStyle({ dashArray: S.dash, dashOffset: String(-off) });
         const pts = pl.getLatLngs().map(ll => map.latLngToLayerPoint(ll));
         for (let k = 1; k < pts.length; k++) off += pts[k].distanceTo(pts[k - 1]);
-        off %= MAP_DASH_LEN;
+        off %= S.len;
       }
+    }
+    function styleR2Extra(r, i, st) {
+      const S = R2_STYLES[r2Style];
+      if (S.dotW && st !== 0) r.layers.segs[i].setStyle({ weight: st === 1 ? S.dotW : previewWeight() + 1 });
+      const c = r.layers.casing[i];
+      if (!S.casing || st === 0) c.setStyle({ opacity: 0 });
+      else c.setStyle({ color: S.casing, weight: st === 1 ? 5.5 : previewWeight() + 2.5,
+                        opacity: st === 1 ? S.caseOp : S.caseOp * 0.35 });
+    }
+    function setR2Style(v) {
+      r2Style = v;
+      riders.forEach(dashRider);
+      paintTrails(true);
     }
     riders.forEach(buildRiderLayers);
     _vis.polylines = P.layers.segs;
@@ -2390,6 +2421,7 @@ function renderVisualization(DATA) {
       else pl.setStyle(r.hasPressure
         ? {color:_colorFor(pl._pressure,vr[0],vr[1]),weight:2,opacity:0.95}
         : {color:r.color,weight:2,opacity:0.95});
+      if (r !== P) styleR2Extra(r, i, st);
     }
     // The untravelled preview thins out as you zoom out: overlapping tacks
     // otherwise merge into a solid grey mass over the whole-track view.
@@ -2823,6 +2855,13 @@ function renderVisualization(DATA) {
       gap.innerHTML = 'Apart <strong>—</strong>';
       gapEl = gap.querySelector('strong');
       ridersRow.appendChild(gap);
+      // TRIAL: map style picker for rider 2.
+      const sel = document.createElement('select');
+      sel.title = 'Rider 2 map style (trial)';
+      sel.style.cssText = 'margin-left:12px;background:#1a1a1a;color:#e0e0e0;border:1px solid #444;border-radius:4px;font:inherit;padding:1px 4px';
+      Object.entries(R2_STYLES).forEach(([k, S]) => sel.add(new Option('Map: ' + S.label, k, false, k === r2Style)));
+      sel.addEventListener('change', () => setR2Style(sel.value));
+      ridersRow.appendChild(sel);
       // Offset row for rider 2 (B6 / B7)
       const r = riders[1];
       const lbl = document.createElement('span'); lbl.className = 'pb-label'; lbl.style.marginLeft = '0';

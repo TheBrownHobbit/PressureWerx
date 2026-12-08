@@ -1229,6 +1229,8 @@ function processRecords(records, tz = null) {
   } else {
     primaryKey = 'pressure_le' in channels ? 'pressure_le'
                : 'pressure_st' in channels ? 'pressure_st'
+               : 'pressure_psi' in channels ? 'pressure_psi'
+               : 'pressure_ds' in channels ? 'pressure_ds'   // DS-only file: it colours the map
                : 'pressure_psi';
     // DS always replaces Strut when both are somehow present in a file.
     const secondaryKey = (primaryKey === 'pressure_le' && 'pressure_ds' in channels) ? 'pressure_ds'
@@ -2157,29 +2159,39 @@ function renderVisualization(DATA) {
         }
       }
 
-      // Other riders: one path per series, in rider colour; brighter inside
-      // the time window, faint outside (§4.5).
+      // Other riders: coloured by pressure exactly like the primary (LE and
+      // Strut/DS alike, faint grey outside the window), but always DASHED.
+      // Each segment is its own <line>, so the dash pattern is carried across
+      // them with a running stroke-dashoffset instead of restarting per line.
+      const R2_DASH = '5,3', R2_DASH_LEN = 8;
       for (const r of graphRiders()) {
-        const series = [{ p: lePressures(r), y: yS, dash: '5,3' }];
+        const vr = riderVRange(r);
+        const series = [{ p: lePressures(r), y: yS, lo: vr[0], hi: vr[1] }];
         if (r.hasTwoSensors && strutChk.checked) {
           const yr = hasDS(r) ? yS2 : yS;
-          if (yr) series.push({ p: secPressures(r), y: yr, dash: '1.5,2.5' });
+          if (yr) {
+            // Same rule as the primary's second sensor: the LE colour range
+            // as a fraction of the LE data range, applied to its own range.
+            const d = r.data, leSpan = d.data_max - d.data_min, secSpan = d.data_max_st - d.data_min_st;
+            const f0 = leSpan ? (vr[0] - d.data_min) / leSpan : 0;
+            const f1 = leSpan ? (vr[1] - d.data_min) / leSpan : 1;
+            series.push({ p: secPressures(r), y: yr, lo: d.data_min_st + f0 * secSpan, hi: d.data_min_st + f1 * secSpan });
+          }
         }
-        let i0 = -1, i1 = -1;
-        for (let i = 0; i < r.N; i++) if (inWin(r.segMs[i])) { if (i0 < 0) i0 = i; i1 = i; }
-        const ptsFor = (ser, a, b) => {
-          const pts = [];
-          for (let i = a; i <= b; i++) pts.push(xT(r.segMs[i]).toFixed(1) + ',' + ser.y(ser.p[i]).toFixed(1));
-          // segment b runs to the next segment's start (or the rider's end)
-          const xe = xT(b + 1 < r.N ? r.segMs[b + 1] : r.endMs), ye = ser.y(ser.p[Math.min(b + 1, r.N - 1)]);
-          pts.push(xe.toFixed(1) + ',' + ye.toFixed(1));
-          return pts.join(' ');
-        };
         for (const ser of series) {
-          tgSvg.appendChild(el('polyline', { points: ptsFor(ser, 0, r.N - 1), fill: 'none', stroke: r.color,
-            'stroke-width': '1', 'stroke-opacity': '0.3', 'stroke-dasharray': ser.dash }));
-          if (i0 >= 0) tgSvg.appendChild(el('polyline', { points: ptsFor(ser, i0, i1), fill: 'none', stroke: r.color,
-            'stroke-width': '1.6', 'stroke-opacity': '0.95', 'stroke-dasharray': ser.dash }));
+          let off = 0;
+          for (let i = 0; i < r.N; i++) {
+            const p = ser.p[i], inW = inWin(r.segMs[i]);
+            const x1 = xT(r.segMs[i]), x2 = xT(i + 1 < r.N ? r.segMs[i + 1] : r.endMs);
+            const y1 = ser.y(p), y2 = i + 1 < r.N ? ser.y(ser.p[i + 1]) : y1;
+            tgSvg.appendChild(el('line', {
+              x1, y1, x2, y2,
+              stroke: inW ? _colorFor(p, ser.lo, ser.hi) : '#dcdcdc',
+              'stroke-width': inW ? '2.0' : '1.2', 'stroke-opacity': inW ? '0.95' : '0.55',
+              'stroke-dasharray': R2_DASH, 'stroke-dashoffset': (-off).toFixed(2),
+            }));
+            off = (off + Math.hypot(x2 - x1, y2 - y1)) % R2_DASH_LEN;
+          }
         }
       }
 

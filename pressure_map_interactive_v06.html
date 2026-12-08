@@ -553,6 +553,8 @@ body {
   padding: 2px 9px; border: 1px solid var(--border); border-radius: 5px;
   background: #1a1a1a; font-size: 12px; color: var(--muted);
 }
+#vis .pb-gapline { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+#vis .pb-gapline input { cursor: pointer; accent-color: #aaa; margin: 0; }
 #vis .pb-gap strong { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-weight: 600; color: var(--brand-ink); font-variant-numeric: tabular-nums; }
 #vis .pb-offset { align-items: center; flex-wrap: wrap; gap: 0; margin-top: 4px; }
 #vis .pb-offset button { margin-top: 0; padding: 4px 8px; margin-right: 3px; }
@@ -2652,11 +2654,21 @@ function renderVisualization(DATA) {
         else if (nowMs > r.endMs) el.textContent = 'finished';
         else { el.textContent = speedKn(r, nowMs).toFixed(1) + ' kn'; live.push(r); }
       });
-      if (gapEl) gapEl.textContent = live.length === 2
-        ? Math.round(distM(riderPosAt(live[0], nowMs), riderPosAt(live[1], nowMs))).toLocaleString('en-NZ') + ' m'
+      const both = live.length === 2;
+      const a = both && riderPosAt(live[0], nowMs), b = both && riderPosAt(live[1], nowMs);
+      if (gapEl) gapEl.textContent = both
+        ? Math.round(distM(a, b)).toLocaleString('en-NZ') + ' m'
         : '—';
+      // Medium-grey line joining the two riders' dots (toggle next to "Apart").
+      if (both && showGapLine) { gapLine.setLatLngs([a, b]); if (!map.hasLayer(gapLine)) gapLine.addTo(map); }
+      else gapLine.remove();
     }
     let gapEl = null;
+    let showGapLine = true;
+    // Own pane above every trail (overlayPane is 400) and below the dots (600).
+    map.createPane('gapLinePane').style.zIndex = 450;
+    const gapLine = L.polyline([], { color: '#8c8c8c', weight: 3, opacity: 1, interactive: false,
+                                     pane: 'gapLinePane', renderer: L.svg({ pane: 'gapLinePane' }) });
 
     function renderPlayhead() {
       const ps = clockFrac(winS) * 100, pe = clockFrac(winE) * 100;
@@ -2849,10 +2861,19 @@ function renderVisualization(DATA) {
         wrapR.append(el, r.statEl);
         ridersRow.appendChild(wrapR);
       });
+      // Distance apart, with a toggle for the connecting line on the map.
+      const gapWrap = document.createElement('span'); gapWrap.className = 'pb-rider';
+      const gapLbl = document.createElement('label'); gapLbl.className = 'pb-gapline';
+      gapLbl.title = 'Show / hide the line between the riders on the map';
+      const gapCb = document.createElement('input'); gapCb.type = 'checkbox'; gapCb.checked = showGapLine;
+      gapCb.setAttribute('aria-label', 'Line between riders');
+      gapCb.addEventListener('change', () => { showGapLine = gapCb.checked; renderReadouts(); });
+      gapLbl.append(gapCb, document.createTextNode('Line'));
       const gap = document.createElement('span'); gap.className = 'pb-gap'; gap.title = 'Distance apart';
       gap.innerHTML = 'Apart <strong>—</strong>';
       gapEl = gap.querySelector('strong');
-      ridersRow.appendChild(gap);
+      gapWrap.append(gap, gapLbl);
+      ridersRow.appendChild(gapWrap);
       // Rider 2's line style (map + graph).
       const sel = document.createElement('select');
       sel.className = 'pb-r2style';
@@ -2918,6 +2939,7 @@ function renderVisualization(DATA) {
     _vis.removeRider2 = () => {
       if (riders.length < 2) return;
       const r = riders.pop();
+      gapLine.remove();
       r.layers.group.remove();
       r.layers.marker.remove();
       r.layers.hoverDot.remove();

@@ -1957,6 +1957,7 @@ function renderVisualization(DATA) {
       });
       r.layers.segs.forEach((pl, i) => pl.bindTooltip(segTooltip(r, i), {sticky:true}));
       r.segState = new Int8Array(r.N).fill(-1);   // -1 = not styled yet
+      dashRider(r);
       r.layers.marker = L.circleMarker([0, 0], {
         radius: 7, color: '#000', weight: 2, fillColor: previewColor(r), fillOpacity: 1,
         pane: 'markerPane', interactive: false,
@@ -1966,6 +1967,22 @@ function renderVisualization(DATA) {
         radius: 6, color: '#000', weight: 2, fillColor: r.color, fillOpacity: 0.9,
         pane: 'markerPane', interactive: false,
       });
+    }
+    // Rider 2's map trail is dashed (rider 1 solid, as on the graph). Every
+    // segment is its own polyline, so the dash pattern is carried across them
+    // with a running dashOffset measured in screen pixels; it is recomputed
+    // on zoom, because pixel lengths change with zoom. Dash options merge into
+    // the path's options, so styleSeg's colour/weight changes keep them.
+    const MAP_DASH = '6,4', MAP_DASH_LEN = 10;
+    function dashRider(r) {
+      if (r === P || !r.layers.segs) return;
+      let off = 0;
+      for (const pl of r.layers.segs) {
+        pl.setStyle({ dashArray: MAP_DASH, dashOffset: String(-off) });
+        const pts = pl.getLatLngs().map(ll => map.latLngToLayerPoint(ll));
+        for (let k = 1; k < pts.length; k++) off += pts[k].distanceTo(pts[k - 1]);
+        off %= MAP_DASH_LEN;
+      }
     }
     riders.forEach(buildRiderLayers);
     _vis.polylines = P.layers.segs;
@@ -2381,6 +2398,7 @@ function renderVisualization(DATA) {
       return z >= 16 ? 1.5 : z >= 14 ? 1 : z >= 13 ? 0.7 : 0.5;
     }
     map.on('zoomend', () => {
+      riders.forEach(dashRider);
       riders.forEach(r => {
         for (let i = 0; i < r.N; i++) if (r.segState[i] === 2) styleSeg(r, i, 2);
       });

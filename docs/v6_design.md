@@ -83,7 +83,7 @@ I or J. Those letters were skipped when it was drafted; nothing is missing.)
 | # | Decision |
 |---|---|
 | **F13** | Session stats in the header (date, time, duration, distance, mean pressure) are for the **primary rider only**. |
-| — | When rider 2 is present, add the comparison readouts from `course_comp.html`: **live speed (kn) per rider** and **distance apart (m)**. A **"Line" toggle** next to "Apart" (on by default) draws a medium-grey line joining the two riders' dots on the map, with the distance apart labelled at its midpoint (added 9 Dec 2026). |
+| — | When rider 2 is present, add the comparison readouts from `course_comp.html`: **live speed (kn) per rider** and **distance apart (m)**. A **"Line" toggle** next to "Apart" (on by default) draws a medium-grey line joining the two riders' dots on the map, with the distance apart labelled at its midpoint as plain text, no box (added 9 Dec 2026). A **"Follow rider(s)"** checkbox in the playback row (off by default): with one rider on the map it keeps that rider centred without changing zoom; with two it centres between them and zooms out to keep both in view, zooming back in as they close up but never past the zoom you last chose yourself. |
 | **F14** | **One set of settings for everyone:** smoothing, interpolation highlight, strut toggle. |
 
 ### G. Export

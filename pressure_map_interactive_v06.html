@@ -570,7 +570,8 @@ body {
 .leaflet-tooltip.gap-label {
   font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-weight: 600; font-size: 11px;
   font-variant-numeric: tabular-nums; color: #e8e8e8;
-  background: rgba(10,10,10,.85); border: 1px solid #8c8c8c; padding: 1px 5px; box-shadow: none;
+  background: none; border: none; padding: 0; box-shadow: none;
+  text-shadow: 0 0 2px #000, 0 0 3px #000, 0 0 4px rgba(0,0,0,.8);   /* readable on any background */
 }
 .leaflet-tooltip.gap-label::before { display: none; }   /* no pointer arrow */
 .leaflet-tooltip.rider-label-0 { border-color: #E8291C; color: #ff8a80; }
@@ -2610,6 +2611,7 @@ function renderVisualization(DATA) {
         <button type="button" class="pb-fwd" title="Forward 30 s (→: 10 s, Shift+→: 1 min)">+30 s</button>
         <span class="pb-label">Speed</span><span class="pb-speeds" title="Playback speed ([ / ])"></span>
         <label class="interp-toggle-label" title="Colour only the last ${TAIL_S / 60} minutes behind the playhead"><input type="checkbox" class="pb-tails"> Shorten tails</label>
+        <label class="interp-toggle-label pb-follow-lbl" title="Keep the map on the rider (two riders: centred between them, zooming out to keep both in view)"><input type="checkbox" class="pb-follow"> <span>Follow rider</span></label>
         <span class="pb-now">Now: <strong>—</strong></span>
       </div>
       <div class="pb-offset"></div>`;
@@ -2620,6 +2622,7 @@ function renderVisualization(DATA) {
     const nowLbl   = pbPanel.querySelector('.pb-now strong');
     const speedBox = pbPanel.querySelector('.pb-speeds');
     const tailsChk = pbPanel.querySelector('.pb-tails');
+    const followChk = pbPanel.querySelector('.pb-follow');
 
     function updateGraphPlayhead() {
       if (!tgPlayhead) return;
@@ -2699,7 +2702,33 @@ function renderVisualization(DATA) {
         else { m.setLatLng(riderPosAt(r, nowMs)); if (!map.hasLayer(m)) m.addTo(map); }
       });
       renderReadouts();
+      followRiders();
     }
+    // "Follow rider(s)": one rider on the water → keep it centred, zoom
+    // untouched. Two → centre between them and zoom out as needed to keep both
+    // in view, zooming back in as they close up, but never past the zoom you
+    // last chose yourself (followZoom).
+    let followZoom = null, followMoving = false;
+    function followRiders() {
+      if (!followChk.checked) return;
+      const pts = riders.filter(r => map.hasLayer(r.layers.marker)).map(r => r.layers.marker.getLatLng());
+      if (!pts.length) return;
+      if (followZoom === null) followZoom = map.getZoom();
+      followMoving = true;
+      if (pts.length === 1) map.setView(pts[0], map.getZoom(), { animate: false });
+      else {
+        const b = L.latLngBounds(pts), z = map.getZoom();
+        const fitZ  = Math.min(followZoom, map.getBoundsZoom(b.pad(0.25)));   // both comfortably in view
+        const roomZ = Math.min(followZoom, map.getBoundsZoom(b.pad(0.8)));    // room to zoom in
+        // Hysteresis: zoom out when they no longer fit, in only when well inside.
+        const nz = fitZ < z ? fitZ : roomZ > z ? roomZ : z;
+        map.setView(b.getCenter(), nz, { animate: false });
+      }
+      followMoving = false;
+    }
+    // A zoom you make yourself becomes the closest follow zoom for two riders.
+    map.on('zoomend', () => { if (!followMoving) followZoom = map.getZoom(); });
+    followChk.addEventListener('change', () => { followZoom = map.getZoom(); followRiders(); });
     function seek(t) {
       nowMs = Math.max(winS, Math.min(winE, t));
       headAtEnd = nowMs >= winE;
@@ -2848,6 +2877,7 @@ function renderVisualization(DATA) {
       gapEl = null;
       // Strut/DS toggle (D9) shows if any rider has a second sensor.
       strutLbl.style.display = riders.some(r => r.hasTwoSensors) ? '' : 'none';
+      pbPanel.querySelector('.pb-follow-lbl span').textContent = comparing ? 'Follow riders' : 'Follow rider';
       if (!comparing) return;
       riders.forEach(r => {
         const el = document.createElement(r === P ? 'span' : 'label');

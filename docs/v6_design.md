@@ -197,9 +197,12 @@ track as one polyline per rider. Use the canvas renderer (`preferCanvas: true`).
 
 - **Rider 1:** keep v05's styling exactly. That keeps single-rider mode unchanged.
 - **Rider 2:** the same graph, **coloured by pressure exactly like rider 1** (its own colour range,
-  as on the map) but **always dashed**; rider 1 is always solid. A rider's second sensor (Strut/DS)
-  is styled the same as its LE line: solid for rider 1, dashed for rider 2. Decided 9 Dec 2026
-  (Q4); this replaced the first build's plain rider-colour lines.
+  as on the map), in rider 2's **line style**; rider 1 is always solid. A rider's second sensor
+  (Strut/DS) is styled the same as its LE line. Decided 9 Dec 2026 (Q4); this replaced the first
+  build's plain rider-colour lines.
+- **Rider 2 line style picker** (in the rider row): **Dashed** (default), **Dotted** or **Solid**.
+  It applies to rider 2's map trail and graph lines alike. Outlined styles (dark, white, dashed +
+  outline) were tried on 9 Dec 2026 and rejected.
 - **Map sensor:** the map always uses a rider's LE sensor; a Strut or DS sensor colours the map
   only when it is that rider's only sensor.
 - **X-axis:** the shared absolute clock (union of both riders, limited to the time window).
@@ -236,7 +239,7 @@ Also ignore a second-file drop in that case. Phones then behave exactly like v05
 | **Q1** ✅ | **"Heat map only on the trail" in single-rider mode.** Trail-only would leave a paused single-rider view mostly faint, which conflicts with the 90% principle. | **Decided:** the heat map covers the whole window by default (v05's look). One **"Shorten tails"** checkbox limits it to the last **5 minutes**; the length can be tuned later. |
 | **Q2** ✅ | Can an **untimed GPX be the primary rider**? | **Decided:** allow it with a **warning**. Use **elapsed time** for both riders (see §4.2). |
 | **Q3** | B5's overlap check can't run when rider 2 is untimed. | Skip the check and align the starts (B7). |
-| **Q4** ✅ | Graph line styles with up to 4 lines (2 riders × LE + Strut/DS). | **Decided 9 Dec 2026:** all lines coloured by pressure; rider 1 solid, rider 2 dashed (§4.5). |
+| **Q4** ✅ | Graph line styles with up to 4 lines (2 riders × LE + Strut/DS). | **Decided 9 Dec 2026:** all lines coloured by pressure; rider 1 solid, rider 2 in the picked style, dashed by default (§4.5). |
 | **Q5** | Should tablets (iPad landscape) allow comparison? | Block for now; revisit if wanted. |
 | **Q6** | Can rider 2 be a pressure-less GPX while the primary has pressure (and vice versa)? | Yes. Pressure-less riders draw in rider colour and add no graph lines. |
 | **Q7** | Should the time window also shrink to the overlap of the two riders when rider 2 is added? | No. Keep the primary rider's full window; rider 2 simply has no trail where it has no data. |

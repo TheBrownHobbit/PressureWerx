@@ -532,6 +532,10 @@ body {
 #vis .pb-rider { display: inline-flex; align-items: center; gap: 6px; user-select: none; }
 #vis label.pb-rider { cursor: pointer; }
 #vis .pb-rider input { cursor: pointer; accent-color: #aaa; margin: 0; }
+#vis .pb-r2style {
+  background: #1a1a1a; color: var(--brand-ink); border: 1px solid #444; border-radius: 4px;
+  font: inherit; padding: 1px 4px; cursor: pointer;
+}
 #vis .pb-rider .sw { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
 #vis .pb-rider strong { color: var(--brand-ink); font-weight: 600; }
 #vis .pb-rider.off .sw { opacity: .3; }
@@ -1956,11 +1960,6 @@ function renderVisualization(DATA) {
         return pl;
       });
       r.layers.segs.forEach((pl, i) => pl.bindTooltip(segTooltip(r, i), {sticky:true}));
-      // TRIAL: an outline ("casing") under each of rider 2's segments, in a
-      // pane below every trail; invisible unless the chosen style uses it.
-      if (r !== P) r.layers.casing = D.segments.map(([la1,lo1,la2,lo2]) =>
-        L.polyline([[la1,lo1],[la2,lo2]], { pane:'r2case', renderer:caseRenderer, interactive:false,
-                                            weight:5, opacity:0, color:'#000' }).addTo(target));
       r.segState = new Int8Array(r.N).fill(-1);   // -1 = not styled yet
       dashRider(r);
       r.layers.marker = L.circleMarker([0, 0], {
@@ -1978,21 +1977,22 @@ function renderVisualization(DATA) {
     // with a running dashOffset measured in screen pixels; it is recomputed
     // on zoom, because pixel lengths change with zoom. Dash options merge into
     // the path's options, so styleSeg's colour/weight changes keep them.
-    // TRIAL (branch map-style-trials): rider 2 map styles, switchable live.
+    // Rider 2's line style, picked in the rider row and shared by the map
+    // trail and the graph lines (rider 1 is always solid). Each map segment
+    // and graph segment is its own element, so a dash pattern is carried
+    // across them with a running offset (map: screen pixels, recomputed on
+    // zoom). Dash options merge into the path's options, so styleSeg's
+    // colour/weight changes keep them.
     const R2_STYLES = {
-      dash:        { label: 'Dashed',              dash: '6,4',   len: 10 },
-      dots:        { label: 'Dotted',              dash: '0.1,6', len: 6.1, dotW: 3.5 },
-      plain:       { label: 'Solid (as rider 1)' },
-      caseDark:    { label: 'Solid, dark outline', casing: '#000000', caseOp: 0.8 },
-      caseLight:   { label: 'Solid, white outline', casing: '#ffffff', caseOp: 0.9 },
-      dashCase:    { label: 'Dashed, dark outline', dash: '6,4', len: 10, casing: '#000000', caseOp: 0.8 },
+      dash:  { label: 'Dashed', map: { dash: '6,4',   len: 10 },  graph: { dash: '5,3',   len: 8 } },
+      dots:  { label: 'Dotted', map: { dash: '0.1,6', len: 6.1, w: 3.5 },
+                                graph: { dash: '0.1,4', len: 4.1, w: '2.6', cap: 'round' } },
+      solid: { label: 'Solid',  map: {}, graph: {} },
     };
     let r2Style = 'dash';
-    map.createPane('r2case').style.zIndex = 399;          // just under overlayPane (400)
-    const caseRenderer = L.svg({ pane: 'r2case' });
     function dashRider(r) {
       if (r === P || !r.layers.segs) return;
-      const S = R2_STYLES[r2Style];
+      const S = R2_STYLES[r2Style].map;
       if (!S.dash) { r.layers.segs.forEach(pl => pl.setStyle({ dashArray: null, dashOffset: null })); return; }
       let off = 0;
       for (const pl of r.layers.segs) {
@@ -2002,18 +2002,15 @@ function renderVisualization(DATA) {
         off %= S.len;
       }
     }
+    // Dotted needs a heavier line so the round dots read as dots.
     function styleR2Extra(r, i, st) {
-      const S = R2_STYLES[r2Style];
-      if (S.dotW && st !== 0) r.layers.segs[i].setStyle({ weight: st === 1 ? S.dotW : previewWeight() + 1 });
-      const c = r.layers.casing[i];
-      if (!S.casing || st === 0) c.setStyle({ opacity: 0 });
-      else c.setStyle({ color: S.casing, weight: st === 1 ? 5.5 : previewWeight() + 2.5,
-                        opacity: st === 1 ? S.caseOp : S.caseOp * 0.35 });
+      const w = R2_STYLES[r2Style].map.w;
+      if (w && st !== 0) r.layers.segs[i].setStyle({ weight: st === 1 ? w : previewWeight() + 1 });
     }
     function setR2Style(v) {
       r2Style = v;
       riders.forEach(dashRider);
-      paintTrails(true);
+      applyColors();          // restyles the trails and redraws the graph
     }
     riders.forEach(buildRiderLayers);
     _vis.polylines = P.layers.segs;
@@ -2208,10 +2205,10 @@ function renderVisualization(DATA) {
       }
 
       // Other riders: coloured by pressure exactly like the primary (LE and
-      // Strut/DS alike, faint grey outside the window), but always DASHED.
-      // Each segment is its own <line>, so the dash pattern is carried across
-      // them with a running stroke-dashoffset instead of restarting per line.
-      const R2_DASH = '5,3', R2_DASH_LEN = 8;
+      // Strut/DS alike, faint grey outside the window), in the picked line
+      // style (dashed / dotted / solid). Each segment is its own <line>, so the
+      // dash pattern is carried across them with a running stroke-dashoffset.
+      const GS = R2_STYLES[r2Style].graph;
       for (const r of graphRiders()) {
         const vr = riderVRange(r);
         const series = [{ p: lePressures(r), y: yS, lo: vr[0], hi: vr[1] }];
@@ -2235,10 +2232,11 @@ function renderVisualization(DATA) {
             tgSvg.appendChild(el('line', {
               x1, y1, x2, y2,
               stroke: inW ? _colorFor(p, ser.lo, ser.hi) : '#dcdcdc',
-              'stroke-width': inW ? '2.0' : '1.2', 'stroke-opacity': inW ? '0.95' : '0.55',
-              'stroke-dasharray': R2_DASH, 'stroke-dashoffset': (-off).toFixed(2),
+              'stroke-width': inW ? (GS.w || '2.0') : '1.2', 'stroke-opacity': inW ? '0.95' : '0.55',
+              ...(GS.dash ? { 'stroke-dasharray': GS.dash, 'stroke-dashoffset': (-off).toFixed(2),
+                              ...(GS.cap ? { 'stroke-linecap': GS.cap } : {}) } : {}),
             }));
-            off = (off + Math.hypot(x2 - x1, y2 - y1)) % R2_DASH_LEN;
+            if (GS.dash) off = (off + Math.hypot(x2 - x1, y2 - y1)) % GS.len;
           }
         }
       }
@@ -2855,11 +2853,12 @@ function renderVisualization(DATA) {
       gap.innerHTML = 'Apart <strong>—</strong>';
       gapEl = gap.querySelector('strong');
       ridersRow.appendChild(gap);
-      // TRIAL: map style picker for rider 2.
+      // Rider 2's line style (map + graph).
       const sel = document.createElement('select');
-      sel.title = 'Rider 2 map style (trial)';
-      sel.style.cssText = 'margin-left:12px;background:#1a1a1a;color:#e0e0e0;border:1px solid #444;border-radius:4px;font:inherit;padding:1px 4px';
-      Object.entries(R2_STYLES).forEach(([k, S]) => sel.add(new Option('Map: ' + S.label, k, false, k === r2Style)));
+      sel.className = 'pb-r2style';
+      sel.title = "Rider 2's line style on the map and graph";
+      sel.setAttribute('aria-label', "Rider 2's line style");
+      Object.entries(R2_STYLES).forEach(([k, S]) => sel.add(new Option(S.label, k, false, k === r2Style)));
       sel.addEventListener('change', () => setR2Style(sel.value));
       ridersRow.appendChild(sel);
       // Offset row for rider 2 (B6 / B7)

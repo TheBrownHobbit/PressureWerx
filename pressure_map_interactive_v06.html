@@ -2327,9 +2327,20 @@ function renderVisualization(DATA) {
 
     // ── 6c. Map colouring ──────────────────────────────────────────────────
     // A rider's colour range: the primary uses vmin/vmax directly; any other
-    // rider gets the same fraction of its own LE data range (design C).
+    // rider is anchored to its own default range (10th–90th percentile), and
+    // slider moves carry over in proportion to each rider's default span.
+    // At default sliders both riders therefore use their full gradient.
+    // (Scaling by min–max range instead let outliers push most of rider 2's
+    // trail off the blue end of the scale.)
     function riderVRange(r) {
       if (r === P) return [vmin, vmax];
+      const pd = DATA.default_max - DATA.default_min;
+      const rd = r.data.default_max - r.data.default_min;
+      if (pd > 0 && rd > 0) {
+        const k = rd / pd;
+        return [r.data.default_min + (vmin - DATA.default_min) * k,
+                r.data.default_min + (vmax - DATA.default_min) * k];
+      }
       const span = DATA.data_max - DATA.data_min;
       const f0 = span ? (vmin - DATA.data_min) / span : 0;
       const f1 = span ? (vmax - DATA.data_min) / span : 1;
